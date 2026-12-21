@@ -1,0 +1,27 @@
+{
+  "name": "pi-xh-suggest",
+  "version": "1.0.0",
+  "description": "Predicts the user's likely next message after each turn and writes it to a file for X Harness.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/XRH66/pi-xh-suggest.git"
+  },
+  "homepage": "https://github.com/XRH66/pi-xh-suggest#readme",
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "scripts": {
+    "test": "node --test index.test.ts index.claude.test.ts xhConfig.batch7.test.ts"
+  }
+}
