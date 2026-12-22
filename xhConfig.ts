@@ -14,7 +14,6 @@ export interface XhSuggestValues {
 
 export const FOLLOW_SESSION_OPTION: SettingOption = { value: "", label: "跟随当前会话" };
 
-// Defaults and ranges follow docs/HARNESS_SCHEDULING_V2_BATCH7.md section 7.5.
 const ITEMS: readonly SettingDefinition[] = [
   {
     key: "enabled",
