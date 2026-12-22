@@ -10,14 +10,13 @@ import {
   filterSuggestion,
   isValidSessionId,
   readEnabledConfig,
-  hasPendingAskUser,
-  isGateRejecting,
   analyzeBackgroundWork,
   NEXT_PROMPT_INSTRUCTION,
   SUGGESTION_TIMEOUT_MS,
   STALE_PREDICTION_MS,
   MAX_SUGGESTION_CHARS,
 } from "./index.ts";
+import { hasPendingAskUser, isGateRejecting } from "./sessionHold.ts";
 
 // ---------------------------------------------------------------------------
 // Fakes and helpers (fake pi / ctx / streamSimple; config & predictions always
@@ -321,7 +320,11 @@ async function waitFor(predicate: () => boolean, attempts = 200) {
 }
 
 async function emitCaptured(fake: ReturnType<typeof createFakePi>, ctx: any) {
-  await fake.emit("context_with_system", { type: "context_with_system", messages: fullTranscriptMessages() }, ctx);
+  // Pi's order: the request is captured before the reply exists, then the reply ends.
+  const messages = fullTranscriptMessages();
+  const reply = messages.pop();
+  await fake.emit("context_with_system", { type: "context_with_system", messages }, ctx);
+  await fake.emit("message_end", { type: "message_end", message: reply }, ctx);
 }
 
 async function settle(fake: ReturnType<typeof createFakePi>, ctx: any, event: any = { type: "agent_settled", aborted: false }) {
@@ -377,7 +380,7 @@ test("normal settle writes prediction file, reuses captured prefix, sorts tools 
     const { ctx, calls, ui } = createCtx(branch);
 
     // context (no system) first, then the full context_with_system snapshot; the latter wins.
-    await fake.emit("context", { type: "context", messages: [mainUserMessage, mainAssistantMessage] }, ctx);
+    await fake.emit("context", { type: "context", messages: [mainUserMessage] }, ctx);
     await emitCaptured(fake, ctx);
     await settle(fake, ctx);
     assert.equal(await waitFor(() => fs.existsSync(predictionPath(root))), true);
@@ -440,8 +443,9 @@ test("context fallback captures system prompt via ctx.getSystemPrompt and messag
     const branch = normalBranch();
     const { ctx, calls } = createCtx(branch, { streamFactory: () => textStream("按建议改"), systemPrompt: "FROM CTX" });
     const user = { role: "user", content: "hello", timestamp: 1 };
-    const assistant = { role: "assistant", content: [{ type: "text", text: "hi" }], timestamp: 2 };
-    await fake.emit("context", { type: "context", messages: [user, assistant] }, ctx);
+    const assistant = branch[1].message;
+    await fake.emit("context", { type: "context", messages: [user] }, ctx);
+    await fake.emit("message_end", { type: "message_end", message: assistant }, ctx);
     await settle(fake, ctx);
     assert.equal(await waitFor(() => fs.existsSync(predictionPath(root))), true);
     assert.equal(calls.length, 1);
@@ -1110,5 +1114,69 @@ test("timeout and provider failures abandon silently without a file or ui.notify
     } finally {
       removeRoot(root);
     }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// The final reply belongs to the prediction request, exactly once
+// ---------------------------------------------------------------------------
+
+test("the side request is the captured prefix plus this turn's reply; a capture without its own reply is not used", async () => {
+  const root = makeRoot();
+  try {
+    const fake = createFakePi();
+    createXhSuggest(fake.pi, { piAgentRoot: root });
+    const branch: any[] = normalBranch();
+    const { ctx, calls } = createCtx(branch);
+    const context = () => fake.emit("context_with_system", { type: "context_with_system", messages: fullTranscriptMessages().slice(0, 2) }, ctx);
+    const end = (message: any) => fake.emit("message_end", { type: "message_end", message }, ctx);
+
+    await context();
+    await end(branch[1].message);
+    await settle(fake, ctx);
+    assert.equal(await waitFor(() => calls.length === 1), true);
+    assert.deepEqual(calls[0].context.messages.slice(0, -1), [mainUserMessage, branch[1].message]);
+
+    // A newer reply is on the branch, but the capture still belongs to the older one.
+    branch.push(assistantEntry("a2", { text: "又改了", timestamp: 5000 }));
+    await settle(fake, ctx);
+    await flush();
+    assert.equal(calls.length, 1, "stale reply");
+
+    // Captured, but this request never got a reply.
+    await context();
+    await settle(fake, ctx);
+    await flush();
+    assert.equal(calls.length, 1, "no reply");
+
+    // Another session never sees this capture.
+    await end(branch[2].message);
+    const other = createCtx(branch, { sessionId: "session-2" });
+    await settle(fake, other.ctx);
+    await flush();
+    assert.equal(other.calls.length, 0, "other session");
+  } finally {
+    removeRoot(root);
+  }
+});
+
+test("/suggest 改开关：带 BOM 的配置照常保留其余设置；写坏的配置不动并提示", async () => {
+  const root = makeRoot();
+  try {
+    const fake = createFakePi();
+    createXhSuggest(fake.pi, { piAgentRoot: root, now: () => 5000 });
+    const { ctx, ui } = createCtx(normalBranch());
+    const command = fake.commands.get("suggest");
+    const configPath = path.join(root, "xh-config", "xh-suggest.json");
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.writeFileSync(configPath, "\ufeff" + JSON.stringify({ values: { maxChars: 33 }, note: "keep" }));
+    await command.handler("off", ctx);
+    assert.deepEqual(JSON.parse(fs.readFileSync(configPath, "utf8")), { values: { maxChars: 33, enabled: false }, note: "keep", updatedAt: 5000 });
+    fs.writeFileSync(configPath, '{"values": {"maxChars": 33,');
+    await command.handler("on", ctx);
+    assert.equal(fs.readFileSync(configPath, "utf8"), '{"values": {"maxChars": 33,');
+    assert.match(JSON.stringify(ui.notifications), /没有改动/);
+  } finally {
+    removeRoot(root);
   }
 });

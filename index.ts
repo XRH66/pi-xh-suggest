@@ -1,7 +1,8 @@
 // starter-slice1/extensions/xh-suggest/index.ts
 // Next-turn prompt suggestion extension for Pi 1.10+ (Win11 x64).
 //
-// - Captures the last main-conversation request (system prompt + complete messages) read-only.
+// - Captures the last main-conversation request (system prompt + complete messages) read-only, and the
+//   reply to it; the side request is that captured prefix plus the reply.
 // - At agent_settled, if the turn ended normally and nothing says the user/model is waiting,
 //   sends one side request through ctx.modelRegistry.streamSimple reusing the captured prefix.
 // - Filters the reply and writes it atomically to
@@ -15,21 +16,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import {
-  buildXhSuggestItems,
-  buildXhSuggestSchema,
-  getFileMtimeMs,
-  modelOptionsFromRegistry,
-  readRawXhUserValues,
-  resolveXhSuggestConfig,
-  writeJsonFileAtomic,
-  writeXhSuggestSchemaAtomic,
-  xhSuggestConfigPaths,
-  type XhConfigEffectiveEntry,
-  type XhConfigOption,
-  type XhSuggestConfig,
-  type XhSuggestSchema,
-} from "./xhConfig.ts";
+import { createSettingsStore, errorMessage, settingsPaths, writeJsonFileAtomic, type EffectiveSetting } from "./extensionSettings.ts";
+import { hasPendingAskUser, isGateRejecting } from "./sessionHold.ts";
+import { modelOptionsFromRegistry, readLegacyEnabled, readXhUserFile, suggestSettings, type XhSuggestValues } from "./xhConfig.ts";
 
 export const CONFIG_FILE_NAME = "xh-suggest.json";
 export const PREDICTIONS_SUBDIR = "xh-suggest";
@@ -51,7 +40,6 @@ export const XH_SUGGEST_SHORT_SYSTEM_PROMPT = [
 
 // Keep in step with tools/ui-gateway.mjs next-prompt endpoint validation.
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
-const ASK_USER_ANSWERS_CUSTOM_TYPE = "pi-web.ask.answers";
 const BACKGROUND_TERMINAL_CHANNEL = "pi-background-tasks:terminal:v1";
 const TERMINAL_BG_STATUSES = new Set([
   "completed",
@@ -128,6 +116,8 @@ export interface CapturedRequest {
   systemPrompt: string;
   messages: any[];
   tools: any[];
+  /** The assistant reply that answered this request; the request itself was captured before it existed. */
+  reply?: any;
 }
 
 interface ActiveRequest {
@@ -151,15 +141,6 @@ interface PredictionPayload {
 
 export function isRecord(value: unknown): value is Record<string, any> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function errorMessage(err: unknown): string {
-  if (err instanceof Error && typeof err.message === "string") return err.message;
-  try {
-    return String(err);
-  } catch {
-    return "unknown error";
-  }
 }
 
 export function isValidSessionId(sessionId: unknown): sessionId is string {
@@ -576,84 +557,6 @@ function messageText(message: any): string {
     .join("\n");
 }
 
-function isInterventionToolResult(message: any): boolean {
-  if (!isRecord(message) || message.role !== "toolResult" || message.isError === true) return false;
-  if (!isRecord(message.details)) return false;
-  if (message.details.interventionRequired === true) return true;
-  if (message.toolName === "ask_user" && isRecord(message.details.ask)) return true;
-  return false;
-}
-
-/**
- * Pending ask_user (or any interventionRequired tool result): the latest
- * conversation-moving message is that tool result. Passive custom entries are
- * skipped; a delivered pi-web.ask.answers custom message or any later
- * user/assistant/toolResult message closes the question.
- */
-export function hasPendingAskUser(branch: any[]): boolean {
-  for (let index = branch.length - 1; index >= 0; index--) {
-    const entry = branch[index];
-    if (!isRecord(entry)) continue;
-    if (entry.type === "custom") continue;
-    if (entry.type === "custom_message") {
-      if (entry.customType === ASK_USER_ANSWERS_CUSTOM_TYPE) return false;
-      continue;
-    }
-    if (entry.type === "compaction" || entry.type === "branch_summary") return false;
-    if (entry.type !== "message" || !isRecord(entry.message)) continue;
-    const message = entry.message;
-    const role = message.role;
-    if (role === "custom") {
-      if (message.customType === ASK_USER_ANSWERS_CUSTOM_TYPE) return false;
-      continue;
-    }
-    if (role === "user" || role === "assistant" || role === "toolResult") {
-      return role === "toolResult" && isInterventionToolResult(message);
-    }
-    if (role === "bashExecution" || role === "branchSummary" || role === "compactionSummary") return false;
-  }
-  return false;
-}
-
-function isGateEntry(entry: any): boolean {
-  if (!isRecord(entry)) return false;
-  if (entry.type === "custom_message" && entry.customType === "orch_settle_gate") return true;
-  if (
-    entry.type === "message" &&
-    isRecord(entry.message) &&
-    entry.message.role === "custom" &&
-    entry.message.customType === "orch_settle_gate"
-  ) {
-    return true;
-  }
-  return false;
-}
-
-/**
- * Orchestrator settle gate state from the branch tail:
- * - the latest orch_settle_gate rejection before any orch_task_state reset => rejecting;
- * - orch_task_state.settleRetries > 0 => still in the rejection loop;
- * - unknown state / malformed state entry => conservative true;
- * - otherwise (latest state reset to 0, or a new user turn / compaction boundary) => false.
- */
-export function isGateRejecting(branch: any[]): boolean {
-  for (let index = branch.length - 1; index >= 0; index--) {
-    const entry = branch[index];
-    if (!isRecord(entry)) continue;
-    if (isGateEntry(entry)) return true;
-    if (entry.type === "custom" && entry.customType === "orch_task_state") {
-      const data = entry.data;
-      if (isRecord(data) && typeof data.settleRetries === "number" && Number.isFinite(data.settleRetries)) {
-        return data.settleRetries > 0;
-      }
-      return true;
-    }
-    if (entry.type === "message" && isRecord(entry.message) && entry.message.role === "user") return false;
-    if (entry.type === "compaction") return false;
-  }
-  return false;
-}
-
 function normalizeBgStatus(status: unknown): "running" | "terminal" | "unknown" {
   if (typeof status !== "string") return "unknown";
   const value = status.trim().toLowerCase();
@@ -842,7 +745,7 @@ export function createXhSuggest(pi: ExtensionAPI, deps: SuggestDeps = {}): void 
       ? path.join(os.tmpdir(), "xh-suggest-node-test-" + process.pid + "-" + Date.now())
       : path.join(os.homedir(), ".pi", "agent"));
   const configPath = deps.configPath ?? path.join(piAgentRoot, CONFIG_FILE_NAME);
-  const configPaths = xhSuggestConfigPaths(piAgentRoot, configPath);
+  const { valuesPath } = settingsPaths(piAgentRoot, "xh-suggest");
   const predictionsDir = path.join(piAgentRoot, PREDICTIONS_SUBDIR, PREDICTIONS_NEXT_SUBDIR);
   const now = deps.now ?? (() => Date.now());
   const scheduleTimeout = deps.setTimeout ?? ((fn: () => void, ms: number) => globalThis.setTimeout(fn, ms));
@@ -851,13 +754,6 @@ export function createXhSuggest(pi: ExtensionAPI, deps: SuggestDeps = {}): void 
   const env = deps.env ?? process.env;
 
   const SOURCE_LABELS: Record<string, string> = { file: "用户设置", env: "环境变量", default: "默认" };
-  let currentConfig: XhSuggestConfig = {
-    values: { enabled: true, model: "", maxChars: MAX_SUGGESTION_CHARS, delaySeconds: 2, timeoutSeconds: SUGGESTION_TIMEOUT_MS / 1000 },
-    effective: {} as XhSuggestConfig["effective"],
-    userValues: {},
-    mtimeMs: null,
-  };
-  let lastConfigMtime: number | null = null;
   let lastCtx: ExtensionContext | undefined;
   let shuttingDown = false;
   let tmpCounter = 0;
@@ -878,52 +774,40 @@ export function createXhSuggest(pi: ExtensionAPI, deps: SuggestDeps = {}): void 
     if (ctx !== undefined && ctx !== null) lastCtx = ctx;
   }
 
-  function configModelOptions(ctx?: ExtensionContext): XhConfigOption[] {
+  function settingsDefinition() {
+    let registry: unknown = null;
     try {
-      const registry = ((ctx ?? lastCtx) as any)?.modelRegistry;
-      return modelOptionsFromRegistry(registry);
+      registry = (lastCtx as any)?.modelRegistry;
     } catch {
-      return modelOptionsFromRegistry(null);
+      // A stale ctx throws on access; fall back to the fixed option.
     }
+    return suggestSettings(modelOptionsFromRegistry(registry));
   }
 
-  function writeSchema(ctx?: ExtensionContext): void {
-    try {
-      const schema: XhSuggestSchema = buildXhSuggestSchema(currentConfig, configModelOptions(ctx), now());
-      writeXhSuggestSchemaAtomic(configPaths.schemaPath, schema, log);
-    } catch (err) {
-      log("[xh-suggest] failed to write schema: " + errorMessage(err));
-    }
-  }
+  // Loads at extension load time and writes the schema (model options only follow-session until a ctx arrives).
+  const settings = createSettingsStore<XhSuggestValues>(settingsDefinition, {
+    piAgentRoot,
+    env,
+    log,
+    now,
+    legacyValue: (key) => (key === "enabled" ? readLegacyEnabled(configPath) : undefined),
+  });
 
   function loadConfig(ctx?: ExtensionContext): void {
     rememberCtx(ctx);
-    currentConfig = resolveXhSuggestConfig({
-      piAgentRoot,
-      legacyConfigPath: configPath,
-      modelOptions: configModelOptions(ctx),
-      env,
-      log,
-    });
-    lastConfigMtime = currentConfig.mtimeMs;
-    writeSchema(ctx);
+    settings.load();
   }
 
   /** Re-read the user values file only when its mtime changed (turn start / turn end / status). */
-  function refreshConfig(ctx?: ExtensionContext): boolean {
+  function refreshConfig(ctx?: ExtensionContext): void {
     rememberCtx(ctx);
-    const mtime = getFileMtimeMs(configPaths.valuesPath);
-    if (mtime === lastConfigMtime) return false;
-    loadConfig(ctx);
-    updateStatus(ctx);
-    return true;
+    if (settings.refresh()) updateStatus(ctx);
   }
 
   function describeEffective(): string {
-    const items = buildXhSuggestItems(configModelOptions());
     const parts: string[] = [];
-    for (const item of items) {
-      const entry = (currentConfig.effective as Record<string, XhConfigEffectiveEntry>)[item.key];
+    for (const item of settingsDefinition().items) {
+      const entry = (settings.effective as Record<string, EffectiveSetting>)[item.key];
       if (!entry) continue;
       let display: string;
       if (item.type === "boolean") display = entry.value === true ? "开启" : "关闭";
@@ -936,21 +820,27 @@ export function createXhSuggest(pi: ExtensionAPI, deps: SuggestDeps = {}): void 
 
   function updateStatus(ctx: ExtensionContext | undefined, detailed = false): void {
     try {
-      const head = currentConfig.values.enabled ? "下一句预测: 开启" : "下一句预测: 关闭";
+      const head = settings.values.enabled ? "下一句预测: 开启" : "下一句预测: 关闭";
       (ctx as any)?.ui?.setStatus?.("xh_suggest", detailed ? head + " · " + describeEffective() : head);
     } catch {
       // UI is optional (headless / tests).
     }
   }
 
-  function writeEnabledConfigAtomic(nextEnabled: boolean): void {
-    const existing = readRawXhUserValues(configPaths.valuesPath);
-    const nextValues = { ...existing, enabled: nextEnabled };
-    writeJsonFileAtomic(configPaths.valuesPath, { values: nextValues, updatedAt: now() }, log, "xh-suggest");
+  /** Returns false (and tells the user) when nothing was written. */
+  function writeEnabledConfigAtomic(nextEnabled: boolean, ctx: any): boolean {
+    const file = readXhUserFile(valuesPath);
+    const saved =
+      file !== null &&
+      writeJsonFileAtomic(valuesPath, { ...file, values: { ...file.values, enabled: nextEnabled }, updatedAt: now() }, log, "xh-suggest");
+    if (saved) return true;
+    try {
+      ctx?.ui?.notify?.((file === null ? "配置文件读不了，没有改动：" : "配置没有写成，没有改动：") + valuesPath, "error");
+    } catch {
+      // UI is optional.
+    }
+    return false;
   }
-
-  // Load at extension load time and write the schema (model options only follow-session until a ctx arrives).
-  loadConfig(undefined);
 
   function predictionPath(sessionId: string): string | null {
     if (!isValidSessionId(sessionId)) return null;
@@ -1307,6 +1197,14 @@ export function createXhSuggest(pi: ExtensionAPI, deps: SuggestDeps = {}): void 
     return undefined;
   });
 
+  pi.on("message_end", async (event, ctx) => {
+    const message = (event as any)?.message;
+    if (!isRecord(message) || message.role !== "assistant") return undefined;
+    const capture = captures.get(sessionKeyOf(ctx));
+    if (capture) capture.reply = message;
+    return undefined;
+  });
+
   // --- Lifecycle / invalidation ---------------------------------------------
 
   pi.on("session_start", async (_event, ctx) => {
@@ -1331,6 +1229,7 @@ export function createXhSuggest(pi: ExtensionAPI, deps: SuggestDeps = {}): void 
     abortAll();
     captures.clear();
     lastSystemPrompts.clear();
+    if (typeof unsubscribeTerminal === "function") unsubscribeTerminal();
   });
 
   pi.on("input", async (_event, ctx) => {
@@ -1371,8 +1270,9 @@ export function createXhSuggest(pi: ExtensionAPI, deps: SuggestDeps = {}): void 
 
   // --- Background-task terminal events --------------------------------------
 
+  let unsubscribeTerminal: unknown;
   try {
-    (pi as any).events?.on?.(BACKGROUND_TERMINAL_CHANNEL, (payload: unknown) => {
+    unsubscribeTerminal = (pi as any).events?.on?.(BACKGROUND_TERMINAL_CHANNEL, (payload: unknown) => {
       try {
         const task = isRecord(payload) && isRecord((payload as any).task) ? (payload as any).task : payload;
         const id = bgSnapshotId(task);
@@ -1401,7 +1301,7 @@ export function createXhSuggest(pi: ExtensionAPI, deps: SuggestDeps = {}): void 
       refreshConfig(ctx);
       if (shuttingDown) return;
       if ((event as any)?.aborted === true) return;
-      if (!currentConfig.values.enabled) return;
+      if (!settings.values.enabled) return;
       const sessionId = rawSessionIdOf(ctx);
       if (!isValidSessionId(sessionId)) return;
       const branch = getBranch(ctx);
@@ -1418,7 +1318,7 @@ export function createXhSuggest(pi: ExtensionAPI, deps: SuggestDeps = {}): void 
       if (bg.running || bg.uncertain) return;
 
       const key = sessionKeyOf(ctx);
-      const modelChoice = currentConfig.values.model;
+      const modelChoice = settings.values.model;
       const registry = (ctx as any).modelRegistry;
       if (!registry || typeof registry.streamSimple !== "function") return;
 
@@ -1428,8 +1328,11 @@ export function createXhSuggest(pi: ExtensionAPI, deps: SuggestDeps = {}): void 
       let model: any;
       if (modelChoice === "") {
         mode = "follow";
-        capture = captures.get(key) ?? null;
-        if (!capture) return;
+        const captured = captures.get(key);
+        // Only the request this turn's final reply answered may be reused; anything else is stale.
+        if (!captured?.reply || captured.reply.timestamp !== lastAssistant.message.timestamp) return;
+        // Append after the captured messages so the provider's cached prefix stays byte-identical.
+        capture = { ...captured, messages: [...captured.messages, lastAssistant.message] };
         model = (ctx as any).model;
         if (!model) return;
       } else {
@@ -1476,9 +1379,9 @@ export function createXhSuggest(pi: ExtensionAPI, deps: SuggestDeps = {}): void 
         forEntryId,
         lastUserEntryId,
         lastUserText,
-        maxChars: currentConfig.values.maxChars,
-        timeoutMs: currentConfig.values.timeoutSeconds * 1000,
-        delayMs: currentConfig.values.delaySeconds * 1000,
+        maxChars: settings.values.maxChars,
+        timeoutMs: settings.values.timeoutSeconds * 1000,
+        delayMs: settings.values.delaySeconds * 1000,
       });
     } catch (err) {
       log("[xh-suggest] settle check failed: " + errorMessage(err));
@@ -1498,13 +1401,13 @@ export function createXhSuggest(pi: ExtensionAPI, deps: SuggestDeps = {}): void 
         return;
       }
       if (arg === "on" || arg === "enable" || arg === "true" || arg === "1") {
-        writeEnabledConfigAtomic(true);
+        if (!writeEnabledConfigAtomic(true, ctx)) return;
         loadConfig(ctx);
         updateStatus(ctx);
         return;
       }
       if (arg === "off" || arg === "disable" || arg === "false" || arg === "0") {
-        writeEnabledConfigAtomic(false);
+        if (!writeEnabledConfigAtomic(false, ctx)) return;
         loadConfig(ctx);
         const key = sessionKeyOf(ctx);
         abortActive(key);

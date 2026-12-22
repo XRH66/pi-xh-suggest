@@ -8,7 +8,7 @@
 
 ## 功能
 
-- 回合正常结束、且没有在等用户回答时，复用本轮已缓存的请求前缀发一次很短的旁路请求，预测下一句（用用户自己的口吻）。
+- 回合正常结束、且没有在等用户回答时，复用本轮已缓存的请求前缀、补上助手的最后一条回复，发一次很短的旁路请求，预测下一句（用用户自己的口吻）。
 - 结果过滤后原子写入 `~/.pi/agent/xh-suggest/next/<会话 ID>.json`；没把握时不写。
 - `/suggest [on | off | status]`；可选配置文件 `~/.pi/agent/xh-config/xh-suggest.json`（开关、模型、最长字数、延迟、超时）。
 
@@ -18,7 +18,27 @@
 pi install git:github.com/XRH66/pi-xh-suggest
 ```
 
+更新：`pi update git:github.com/XRH66/pi-xh-suggest`。改动见 [CHANGELOG.md](CHANGELOG.md)。
+
 需要 Pi（`@earendil-works/pi-coding-agent`）1.10 或更高版本。在 Windows 11 x64 上开发与测试。
+
+## 配置
+
+设置写在 `~/.pi/agent/xh-config/xh-suggest.json`，下一轮对话生效，没写的用默认值：
+
+```json
+{ "values": { "model": "" } }
+```
+
+| 键 | 默认 | 取值 | 环境变量 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `enabled` | `true` | `true` / `false` | `XH_SUGGEST_ENABLED` | 一轮结束后预测下一句。关闭后不再预测。 |
+| `model` | 跟随当前会话 | `服务商/模型` | `XH_SUGGEST_MODEL` | 预测用的模型。跟随当前会话最省；指定模型时只参考最近 6 轮对话，模型不可用时会跳过，不会退回当前会话的模型。 |
+| `maxChars` | `50` | 10–120 | `XH_SUGGEST_MAX_CHARS` | 预测最长字数。预测文字超过这个字数会被丢弃。按字符计算，表情也算一个字。 |
+| `delaySeconds` | `2` | 0–10 | `XH_SUGGEST_DELAY_SECONDS` | 一轮结束后等多久再预测（秒）。一轮结束并通过全部前置判断后，先等这么久再发预测请求；等待期间用户发消息或新一轮开始就取消。 |
+| `timeoutSeconds` | `8` | 3–30 | `XH_SUGGEST_TIMEOUT_SECONDS` | 预测请求超时（秒）。预测请求超过这个时间仍未完成就放弃，不显示错误。 |
+
+设置文件里写了的优先于环境变量。本扩展把有效值与来源写到同目录的 `xh-suggest.schema.json`。
 
 ## 开发与测试
 

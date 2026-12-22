@@ -15,14 +15,16 @@ import {
   RECENT_HISTORY_TURNS,
   TOOL_RESULT_MAX_CHARS,
 } from "./index.ts";
-import {
-  resolveXhSuggestConfig,
-  xhSuggestConfigPaths,
-  XH_SUGGEST_DEFAULTS,
-  FOLLOW_SESSION_OPTION,
-  modelOptionsFromRegistry,
-  buildXhSuggestSchema,
-} from "./xhConfig.ts";
+import { buildSettingsSchema, resolveSettings, settingsPaths } from "./extensionSettings.ts";
+import { FOLLOW_SESSION_OPTION, modelOptionsFromRegistry, readLegacyEnabled, suggestSettings, type XhSuggestValues } from "./xhConfig.ts";
+
+const XH_SUGGEST_DEFAULTS: XhSuggestValues = { enabled: true, model: "", maxChars: 50, delaySeconds: 2, timeoutSeconds: 8 };
+const xhSuggestConfigPaths = (root: string) => settingsPaths(root, "xh-suggest");
+const resolveXhSuggestConfig = (options: { piAgentRoot: string; env: Record<string, string>; log?: (message: string) => void }) =>
+  resolveSettings<XhSuggestValues>(suggestSettings([]), {
+    ...options,
+    legacyValue: (key) => (key === "enabled" ? readLegacyEnabled(path.join(options.piAgentRoot, "xh-suggest.json")) : undefined),
+  });
 
 const TEST_MODEL = {
   id: "deepseek-flash",
@@ -69,7 +71,7 @@ function removeRoot(root: string): void {
 let mtimeTick = 0;
 function writeUserValues(root: string, values: Record<string, unknown>, updatedAt = 111): string {
   const paths = xhSuggestConfigPaths(root);
-  fs.mkdirSync(paths.configDir, { recursive: true });
+  fs.mkdirSync(path.dirname(paths.valuesPath), { recursive: true });
   fs.writeFileSync(paths.valuesPath, JSON.stringify({ values, updatedAt }), "utf8");
   mtimeTick += 1;
   const when = new Date(Date.now() + mtimeTick * 5000);
@@ -303,7 +305,11 @@ async function waitFor(predicate: () => boolean, attempts = 300) {
 }
 
 async function emitCaptured(fake: ReturnType<typeof createFakePi>, ctx: any) {
-  await fake.emit("context_with_system", { type: "context_with_system", messages: mainTranscript() }, ctx);
+  // Pi's order: the request is captured before the reply exists, then the reply ends.
+  const messages: any[] = mainTranscript();
+  const reply = messages.pop();
+  await fake.emit("context_with_system", { type: "context_with_system", messages }, ctx);
+  await fake.emit("message_end", { type: "message_end", message: reply }, ctx);
 }
 
 async function settle(fake: ReturnType<typeof createFakePi>, ctx: any, event: any = { type: "agent_settled", aborted: false }) {
@@ -464,7 +470,7 @@ test("旧文件兼容：新用户值文件有 enabled 以新文件为准，没�
     config = resolveXhSuggestConfig({ piAgentRoot: root, env: {}, log: (m) => logs.push(m) });
     assert.equal(config.values.enabled, true);
     assert.equal(config.effective.enabled.source, "default");
-    assert.ok(logs.some((line) => line.includes("legacy")));
+    assert.ok(logs.some((line) => line.includes("旧配置文件")));
   } finally {
     removeRoot(root);
   }
@@ -545,7 +551,7 @@ test("说明文件：加载即写；session_start 按 getAvailable 重写 model 
     assert.deepEqual(modelOptionsFromRegistry(undefined), [FOLLOW_SESSION_OPTION]);
     assert.deepEqual(modelOptionsFromRegistry({ getAvailable() { throw new Error("boom"); } }), [FOLLOW_SESSION_OPTION]);
     assert.deepEqual(modelOptionsFromRegistry({ getAvailable: () => "nope" }), [FOLLOW_SESSION_OPTION]);
-    const built = buildXhSuggestSchema(resolveXhSuggestConfig({ piAgentRoot: root, env: {} }), [], 777);
+    const built = buildSettingsSchema(suggestSettings(modelOptionsFromRegistry(null)), resolveXhSuggestConfig({ piAgentRoot: root, env: {} }), 777);
     assert.equal(built.items.find((item) => item.key === "model")?.options?.[0].value, "");
     assert.equal(built.items.find((item) => item.key === "model")?.options?.length, 1);
   } finally {
@@ -584,7 +590,7 @@ test("/suggest on/off 原子写新的用户值文件并保留其他值；status 
     await command.handler("off", ctx);
     const afterOff = JSON.parse(fs.readFileSync(paths.valuesPath, "utf8"));
     assert.deepEqual(afterOff, { values: { maxChars: 77, model: "deepseek/deepseek-flash", enabled: false }, updatedAt: 5000 });
-    assert.deepEqual(fs.readdirSync(paths.configDir).filter((name) => name.endsWith(".tmp")), []);
+    assert.deepEqual(fs.readdirSync(path.dirname(paths.valuesPath)).filter((name) => name.endsWith(".tmp")), []);
     assert.match(ui.statuses.xh_suggest, /关闭/);
     const schemaOff = readSchema(root);
     assert.deepEqual(schemaOff.effective.enabled, { value: false, source: "file" });
