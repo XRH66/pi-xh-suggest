@@ -1,10 +1,10 @@
 # pi-xh-suggest
 
-> 每轮结束后预测用户最可能的下一句话，写成文件供 X Harness 输入框显示。
+> 每轮结束后预测用户最可能的下一句话，写成文件供 Oxherd 输入框显示。
 >
-> Predicts the user's likely next message after each turn and writes it to a file for X Harness.
+> Predicts the user's likely next message after each turn and writes it to a file for Oxherd.
 
-本扩展是 X Harness 桌面应用（基于 Pi 的 Windows 桌面端）的一部分：它把结果写成文件，由 X Harness 的网关读取并在界面上显示。单独安装也能运行，但只会生成文件，终端里没有可见效果。
+本扩展是 Oxherd 桌面应用（基于 Pi 的 Windows 桌面端）的一部分：它把结果写成文件，由 Oxherd 的网关读取并在界面上显示。单独安装也能运行，但只会生成文件，终端里没有可见效果。
 
 ## 功能
 

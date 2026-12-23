@@ -1,7 +1,7 @@
 {
   "name": "pi-xh-suggest",
-  "version": "1.1.1",
-  "description": "Predicts the user's likely next message after each turn and writes it to a file for X Harness.",
+  "version": "1.1.2",
+  "description": "Predicts the user's likely next message after each turn and writes it to a file for Oxherd.",
   "license": "MIT",
   "type": "module",
   "keywords": [
