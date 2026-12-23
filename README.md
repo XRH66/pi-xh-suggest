@@ -40,6 +40,19 @@ pi install git:github.com/XRH66/pi-xh-suggest
 
 设置文件里写了的优先于环境变量。本扩展把有效值与来源写到同目录的 `xh-suggest.schema.json`。
 
+## 代码结构
+
+| 文件 | 内容 |
+| :--- | :--- |
+| `index.ts` | 接 Pi 的事件，判断要不要预测，注册命令 |
+| `requestCapture.ts` | 记下主对话最后一次请求（只读） |
+| `backgroundWork.ts`、`sessionHold.ts` | 是否还有后台任务在跑、是否在等用户或收尾检查没过 |
+| `sideRequest.ts` | 发预测请求，随时可以取消 |
+| `suggestionText.ts` | 给模型的要求，以及哪些回答可以用 |
+| `predictionStore.ts` | 写入、删除、清理预测文件 |
+| `settingsState.ts`、`xhConfig.ts`、`extensionSettings.ts` | 当前生效的设置与状态显示、设置项定义、读取与校验 |
+| `sessionBranch.ts` | 读会话编号和最近的消息 |
+
 ## 开发与测试
 
 用 Node.js 24 自带的测试运行器（直接运行 TypeScript，无需安装依赖）：

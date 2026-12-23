@@ -5,17 +5,10 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import {
-  createXhSuggest,
-  filterSuggestion,
-  isValidSessionId,
-  readEnabledConfig,
-  analyzeBackgroundWork,
-  NEXT_PROMPT_INSTRUCTION,
-  SUGGESTION_TIMEOUT_MS,
-  STALE_PREDICTION_MS,
-  MAX_SUGGESTION_CHARS,
-} from "./index.ts";
+import { analyzeBackgroundWork } from "./backgroundWork.ts";
+import { createXhSuggest } from "./index.ts";
+import { isValidSessionId, STALE_PREDICTION_MS } from "./predictionStore.ts";
+import { filterSuggestion, MAX_SUGGESTION_CHARS, NEXT_PROMPT_INSTRUCTION } from "./suggestionText.ts";
 import { hasPendingAskUser, isGateRejecting } from "./sessionHold.ts";
 
 // ---------------------------------------------------------------------------
@@ -767,7 +760,6 @@ test("missing or corrupt config defaults to enabled without throwing; persisted 
     const root = makeRoot();
     try {
       fs.writeFileSync(path.join(root, "xh-suggest.json"), corrupt, "utf8");
-      assert.equal(readEnabledConfig(path.join(root, "xh-suggest.json")), true);
       const fake = createFakePi();
       assert.doesNotThrow(() => createXhSuggest(fake.pi, { piAgentRoot: root }));
       const { ctx, calls } = createCtx(normalBranch());
@@ -1055,8 +1047,7 @@ test("timeout and provider failures abandon silently without a file or ui.notify
       await emitCaptured(fake, ctx);
       await settle(fake, ctx);
       assert.equal(await waitFor(() => calls.length === 1 && scheduled !== null), true);
-      assert.equal(scheduled!.ms, SUGGESTION_TIMEOUT_MS);
-      assert.equal(SUGGESTION_TIMEOUT_MS, 8000);
+      assert.equal(scheduled!.ms, 8000);
       scheduled!.fn();
       await flush();
       assert.equal(calls[0].options.signal.aborted, true);

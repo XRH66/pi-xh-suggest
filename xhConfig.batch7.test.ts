@@ -7,14 +7,9 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import {
-  createXhSuggest,
-  filterSuggestion,
-  NEXT_PROMPT_INSTRUCTION,
-  XH_SUGGEST_SHORT_SYSTEM_PROMPT,
-  RECENT_HISTORY_TURNS,
-  TOOL_RESULT_MAX_CHARS,
-} from "./index.ts";
+import { createXhSuggest } from "./index.ts";
+import { RECENT_HISTORY_TURNS, TOOL_RESULT_MAX_CHARS } from "./sessionBranch.ts";
+import { filterSuggestion, NEXT_PROMPT_INSTRUCTION, XH_SUGGEST_SHORT_SYSTEM_PROMPT } from "./suggestionText.ts";
 import { buildSettingsSchema, resolveSettings, settingsPaths } from "./extensionSettings.ts";
 import { FOLLOW_SESSION_OPTION, modelOptionsFromRegistry, readLegacyEnabled, suggestSettings, type XhSuggestValues } from "./xhConfig.ts";
 
