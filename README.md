@@ -52,6 +52,7 @@ pi install git:github.com/XRH66/pi-xh-suggest
 | `predictionStore.ts` | 写入、删除、清理预测文件 |
 | `settingsState.ts`、`xhConfig.ts`、`extensionSettings.ts` | 当前生效的设置与状态显示、设置项定义、读取与校验 |
 | `sessionBranch.ts` | 读会话编号和最近的消息 |
+| `testKit.ts` | 测试共用的搭场景代码 |
 
 ## 开发与测试
 

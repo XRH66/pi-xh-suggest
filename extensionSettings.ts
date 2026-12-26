@@ -26,7 +26,7 @@ export interface SettingItem {
   key: string;
   label: string;
   help: string;
-  type: "number" | "boolean" | "model";
+  type: "number" | "boolean" | "enum" | "model";
   default: SettingValue;
   min?: number;
   max?: number;
@@ -108,15 +108,39 @@ export function validateSetting(item: SettingDefinition, value: unknown): string
     if (item.integer && !Number.isInteger(value)) return "必须是整数";
     return null;
   }
-  // model：空字符串表示跟随当前会话；指定的模型不存在时由使用方跳过，不在这里拦。
   if (typeof value !== "string") return "必须是字符串";
+  if (item.type === "enum") return item.options?.some((option) => option.value === value) ? null : "不在可选项里";
+  // model：空字符串表示不指定；指定的模型不存在时由使用方跳过，不在这里拦。
   return value === "" || /^[^/]+\/.+$/.test(value) ? null : "格式应为 provider/modelId";
+}
+
+/** 当前能用的模型，做成下拉选项；`first` 是排在最前面、值为空的那一项。读不到模型时只有这一项。 */
+export function modelOptionsFromRegistry(registry: unknown, first: SettingOption): SettingOption[] {
+  const options: SettingOption[] = [{ ...first }];
+  try {
+    const available = (registry as { getAvailable?: () => unknown } | null | undefined)?.getAvailable?.();
+    if (!Array.isArray(available)) return options;
+    const seen = new Set<string>([first.value]);
+    for (const raw of available) {
+      if (!isPlainRecord(raw)) continue;
+      const provider = typeof raw.provider === "string" ? raw.provider.trim() : "";
+      const id = [raw.id, raw.modelId].find((value) => typeof value === "string" && value.trim() !== "")?.trim() ?? "";
+      const value = provider + "/" + id;
+      if (provider === "" || id === "" || seen.has(value)) continue;
+      seen.add(value);
+      const name = typeof raw.name === "string" && raw.name.trim() !== "" ? raw.name.trim() : id;
+      options.push({ value, label: name === id ? value : name + "（" + value + "）" });
+    }
+  } catch {
+    // 模型列表读不到，只给第一项。
+  }
+  return options;
 }
 
 function parseEnvValue(item: SettingDefinition, raw: string): SettingValue | undefined {
   if (item.parseEnv) return item.parseEnv(raw);
   if (item.type === "number") return Number.isFinite(Number(raw)) ? Number(raw) : undefined;
-  if (item.type === "model") return raw;
+  if (item.type === "model" || item.type === "enum") return raw;
   if (/^(1|true|on|yes)$/i.test(raw)) return true;
   if (/^(0|false|off|no)$/i.test(raw)) return false;
   return undefined;

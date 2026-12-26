@@ -1,1173 +1,298 @@
-// starter-slice1/extensions/xh-suggest/index.test.ts
-// Unit tests for xh-suggest; run with: node --test starter-slice1/extensions/xh-suggest/index.test.ts
+// 什么时候预测下一句、问什么、写到哪。运行：node --test index.test.ts
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { analyzeBackgroundWork } from "./backgroundWork.ts";
-import { createXhSuggest } from "./index.ts";
-import { isValidSessionId, STALE_PREDICTION_MS } from "./predictionStore.ts";
-import { filterSuggestion, MAX_SUGGESTION_CHARS, NEXT_PROMPT_INSTRUCTION } from "./suggestionText.ts";
+import { STALE_PREDICTION_MS } from "./predictionStore.ts";
 import { hasPendingAskUser, isGateRejecting } from "./sessionHold.ts";
+import { NEXT_PROMPT_INSTRUCTION, XH_SUGGEST_SHORT_SYSTEM_PROMPT } from "./suggestionText.ts";
+import { MODEL, OTHER_MODEL, USAGE, newGate, normalBranch, start, assistantEntry, customEntry, customMessageEntry, errorStream, textStream, toolResultEntry, userEntry } from "./testKit.ts";
 
-// ---------------------------------------------------------------------------
-// Fakes and helpers (fake pi / ctx / streamSimple; config & predictions always
-// live under a temp piAgentRoot, never the real ~/.pi).
-// ---------------------------------------------------------------------------
+const NOW = 1_800_000_000_000;
 
-const TEST_MODEL = {
-  id: "deepseek-flash",
-  provider: "deepseek",
-  name: "DeepSeek Flash",
-  api: "openai-completions",
-  reasoning: true,
-  contextWindow: 128000,
-  maxTokens: 8192,
-};
+test("一轮正常结束：接在主对话那次请求后面问一句，写下预测，记进用量", async () => {
+  const s = start({ deps: { now: () => NOW } });
+  const [user, reply] = s.branch.map((entry) => entry.message);
+  await s.emit("context", { messages: [user] });
+  await s.finishTurn();
+  assert.deepEqual(s.saved(), { sessionId: "session-1", text: "提交", forEntryId: "a1", lastUserEntryId: "u1", createdAt: NOW });
+  assert.deepEqual(fs.readdirSync(s.nextDir), ["session-1.json"], "不留临时文件");
 
-const DEFAULT_USAGE = {
-  input: 120,
-  output: 4,
-  cacheRead: 1000,
-  cacheWrite: 0,
-  totalTokens: 1124,
-  cost: { input: 0.000036, output: 0.000004, cacheRead: 0.000006, cacheWrite: 0, total: 0.000046 },
-};
+  assert.equal(s.calls.length, 1);
+  const { model, context, options: { signal, ...options } } = s.calls[0];
+  assert.equal(model, MODEL);
+  assert.equal(context.systemPrompt, "MAIN SYSTEM PROMPT\n\nTOOL SECTION\n\nEXTRA SECTION");
+  assert.deepEqual(context.messages, [user, reply, { role: "user", content: NEXT_PROMPT_INSTRUCTION, timestamp: NOW }]);
+  assert.deepEqual(context.tools.map((tool: any) => tool.name), ["bash", "read"]);
+  assert.equal(signal.aborted, false);
+  assert.deepEqual(options, { maxTokens: 60, reasoning: "off", cacheRetention: "none", disableContinuation: true, sessionId: "session-1" });
 
-const SYSTEM_TOOLS = [
-  { name: "read", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } } } },
-  { name: "bash", description: "Run a command", parameters: { type: "object", properties: { command: { type: "string" } } } },
-];
+  assert.equal(s.usage.length, 1);
+  const { note, ...usage } = s.usage[0];
+  assert.equal(typeof note, "string");
+  assert.deepEqual(usage, { kind: "xh-suggest", provider: "deepseek", model: "deepseek-flash", usage: USAGE });
+  assert.deepEqual(s.notifications, []);
+});
 
-function makeRoot(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "xh-suggest-test-"));
-  // Batch 7: the default delaySeconds is 2s. Existing immediate-generation tests pin it to 0 via the
-  // public user values file; config/default/delay behaviour is covered in xhConfig.batch7.test.ts.
-  const dir = path.join(root, "xh-config");
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, "xh-suggest.json"), JSON.stringify({ values: { delaySeconds: 0 }, updatedAt: 0 }), "utf8");
-  return root;
-}
-
-function removeRoot(root: string): void {
-  fs.rmSync(root, { recursive: true, force: true });
-}
-
-function nextDir(root: string): string {
-  return path.join(root, "xh-suggest", "next");
-}
-
-function predictionPath(root: string, sessionId = "session-1"): string {
-  return path.join(nextDir(root), sessionId + ".json");
-}
-
-function createFakePi() {
-  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
-  const busHandlers = new Map<string, Array<(payload: any) => any>>();
-  const commands = new Map<string, any>();
-  const usage: any[] = [];
-  const entries: Array<{ customType: string; data: any }> = [];
-  const pi: any = {
-    on(event: string, handler: (event: any, ctx: any) => any) {
-      const list = handlers.get(event) ?? [];
-      list.push(handler);
-      handlers.set(event, list);
-      return () => {
-        handlers.set(event, (handlers.get(event) ?? []).filter((item) => item !== handler));
-      };
-    },
-    events: {
-      on(channel: string, handler: (payload: any) => any) {
-        const list = busHandlers.get(channel) ?? [];
-        list.push(handler);
-        busHandlers.set(channel, list);
-        return () => {
-          busHandlers.set(channel, (busHandlers.get(channel) ?? []).filter((item) => item !== handler));
-        };
-      },
-      emit(channel: string, payload: any) {
-        for (const handler of [...(busHandlers.get(channel) ?? [])]) handler(payload);
-      },
-    },
-    registerCommand(name: string, options: any) {
-      commands.set(name, options);
-    },
-    appendEntry(customType: string, data: any) {
-      entries.push({ customType, data });
-    },
-    appendUsage(record: any) {
-      usage.push(record);
-    },
+test("只拿得到不带系统提示的请求时，向 Pi 要；Pi 给不出就用这一轮开始时记下的，换了模型或切了分支就不再用", async () => {
+  const promptAfter = async (piPrompt: string, change?: string) => {
+    const s = start();
+    s.ctx.getSystemPrompt = () => piPrompt;
+    await s.emit("before_agent_start", { systemPrompt: "这一轮的提示词" });
+    if (change) await s.emit(change);
+    await s.emit("context", { messages: [s.branch[0].message] });
+    await s.reply();
+    await s.settle();
+    assert.deepEqual(s.calls[0].context.messages.slice(0, -1), s.branch.map((entry) => entry.message));
+    return s.calls[0].context.systemPrompt;
   };
-  async function emit(event: string, payload: any, ctx: any) {
-    for (const handler of [...(handlers.get(event) ?? [])]) {
-      await handler(payload, ctx);
-    }
+  assert.equal(await promptAfter("Pi 给的"), "Pi 给的");
+  assert.equal(await promptAfter(""), "这一轮的提示词");
+  assert.equal(await promptAfter("", "model_select"), "");
+  assert.equal(await promptAfter("", "session_tree"), "");
+});
+
+test("只用这一轮回复对应的那次请求；别的会话看不到它", async () => {
+  const s = start();
+  await s.finishTurn();
+  assert.equal(s.calls.length, 1);
+  s.branch.push(assistantEntry("a2", { text: "又改了", timestamp: 5000 }));
+  await s.settle();
+  assert.equal(s.calls.length, 1, "记下的还是上一条回复的请求");
+  await s.request();
+  await s.settle();
+  assert.equal(s.calls.length, 1, "这次请求还没有回复");
+  await s.reply();
+  await s.settle({}, s.newCtx("session-2"));
+  assert.equal(s.calls.length, 1, "别的会话");
+  await s.settle();
+  assert.equal(s.calls.length, 2);
+});
+
+test("中止、出错、没说完、没有回复或读不到会话时不预测", async () => {
+  const branches = ["error", "length", "toolUse", "aborted"].map((stopReason) => [userEntry("u1", "hi"), assistantEntry("a1", { stopReason })]);
+  for (const branch of [...branches, [userEntry("u1", "hi")], null]) {
+    const s = start({ branch });
+    await s.finishTurn();
+    assert.equal(s.calls.length, 0, JSON.stringify(branch?.at(-1)?.message));
   }
-  return { pi, emit, commands, usage, entries };
-}
+  const aborted = start();
+  await aborted.finishTurn({ aborted: true });
+  assert.equal(aborted.calls.length, 0);
+});
 
-function textStream(text: string, options: { usage?: any; provider?: string; model?: string } = {}) {
-  const usage = options.usage ?? DEFAULT_USAGE;
-  return (async function* () {
-    if (text) yield { type: "text_delta", delta: text };
-    yield {
-      type: "done",
-      reason: "stop",
-      message: {
-        role: "assistant",
-        content: text ? [{ type: "text", text }] : [],
-        api: "openai-completions",
-        provider: options.provider ?? "deepseek",
-        model: options.model ?? "deepseek-flash",
-        usage,
-        stopReason: "stop",
-        timestamp: 3000,
+test("在等用户回答时不预测，答完再预测", async () => {
+  const s = start({ branch: [...normalBranch(), toolResultEntry("t1", "ask_user", { interventionRequired: true, ask: { askId: "q1", questions: [] } })] });
+  await s.finishTurn();
+  assert.equal(s.calls.length, 0);
+  s.branch.push(customMessageEntry("m1", "pi-web.ask.answers", { askId: "q1" }, "answers"));
+  await s.settle();
+  assert.equal(s.calls.length, 1);
+  assert.equal(hasPendingAskUser([toolResultEntry("t2", "request_human_intervention", { interventionRequired: true, reason: "请点一下" })]), true);
+});
+
+test("收尾检查没过时不预测，过了或用户又说了话就行", async () => {
+  const s = start({ branch: [...normalBranch(), customMessageEntry("g1", "orch_settle_gate", undefined, "[SETTLE_GATE 1/6]\nOpen tasks remain")] });
+  await s.finishTurn();
+  assert.equal(s.calls.length, 0);
+  assert.equal(isGateRejecting([...s.branch, userEntry("u2", "继续"), assistantEntry("a2")]), false);
+  s.branch.push(customEntry("s1", "orch_task_state", { settleRetries: 0, tasksVerified: true, tasks: [] }));
+  await s.settle();
+  assert.equal(s.calls.length, 1);
+});
+
+test("后台任务还在跑时不预测，报了结束才预测", async () => {
+  const s = start({ branch: [userEntry("u1", "跑一下构建"), toolResultEntry("t1", "bg_run", { task: { id: "bg-1", name: "build", status: "running" } }), assistantEntry("a1")] });
+  s.terminal({ id: "bg-1", status: "running" });
+  await s.finishTurn();
+  assert.equal(s.calls.length, 0);
+  s.terminal({ id: "bg-1", status: "completed" });
+  await s.settle();
+  assert.equal(s.calls.length, 1);
+});
+
+test("从会话记录看后台任务：有结束通知就算结束；认不出的状态算说不准", () => {
+  const started = (task: any) => toolResultEntry("t1", "bg_run", task ? { task } : {});
+  const ended = customMessageEntry("n1", "background-task-notification", { id: "bg-1", status: "completed" });
+  const check = (...entries: any[]) => analyzeBackgroundWork([userEntry("u1", "跑一下"), ...entries, assistantEntry("a1")], new Set());
+  assert.deepEqual(check(started({ id: "bg-1", status: "running" })), { running: true, uncertain: false });
+  assert.deepEqual(check(started({ id: "bg-1", status: "running" }), ended), { running: false, uncertain: false });
+  assert.deepEqual(check(customEntry("s1", "orch_task_state", { activeBgTaskIds: ["bg-1"] }), started({ id: "bg-1", status: "running" }), ended), { running: false, uncertain: false }, "旧的任务清单不会把它加回来");
+  assert.equal(check(started({ id: "bg-1", status: "mystery" })).uncertain, true);
+  assert.equal(check(started(null)).uncertain, true);
+});
+
+test("同一会话下一轮的预测盖掉上一轮的", async () => {
+  const s = start({ stream: (call) => textStream(call === 1 ? "提交" : "按建议改") });
+  await s.finishTurn();
+  s.branch.push(userEntry("u2", "再调整一下"), assistantEntry("a2", { text: "调整好了", timestamp: 4000 }));
+  await s.finishTurn();
+  const { text, forEntryId, lastUserEntryId } = s.saved();
+  assert.deepEqual([text, forEntryId, lastUserEntryId], ["按建议改", "a2", "u2"]);
+  assert.deepEqual(fs.readdirSync(s.nextDir), ["session-1.json"]);
+});
+
+test("用户发了消息、开始新一轮、压缩：写好的预测删掉，还没回来的作废；换模型只作废", async () => {
+  for (const name of ["input", "before_agent_start", "session_before_compact", "session_compact", "model_select"]) {
+    const done = start();
+    await done.finishTurn();
+    await done.emit(name);
+    assert.equal(done.saved() === null, name !== "model_select", name);
+
+    const { gate, open } = newGate();
+    const s = start({ stream: () => textStream("提交", { gate }) });
+    await s.finishTurn();
+    assert.equal(s.calls[0].options.signal.aborted, false, name);
+    await s.emit(name);
+    assert.equal(s.calls[0].options.signal.aborted, true, name);
+    open();
+    await s.flush();
+    assert.equal(s.saved(), null, name);
+    assert.equal(s.usage.length, 0, name);
+    assert.equal(s.logs.length, 1, name);
+  }
+});
+
+test("一个会话同时只问一次：新的来了旧的作废，旧的晚回来也不盖掉新的", async () => {
+  const gates = [newGate(), newGate()];
+  const s = start({ stream: (call) => textStream(["提交", "按建议改"][call - 1], { gate: gates[call - 1].gate }) });
+  await s.finishTurn();
+  s.branch.push(assistantEntry("a2", { text: "再改一点" }));
+  await s.settle();
+  assert.deepEqual(s.calls.map((call) => call.options.signal.aborted), [true, false]);
+  gates[1].open();
+  await s.flush();
+  gates[0].open();
+  await s.flush();
+  assert.equal(s.saved().text, "按建议改");
+  assert.equal(s.usage.length, 1);
+});
+
+test("请求出错或直接抛出：不写预测、不打扰用户，只记日志", async () => {
+  for (const stream of [() => errorStream("upstream boom"), () => { throw new Error("sync boom"); }]) {
+    const s = start({ stream });
+    await s.finishTurn();
+    assert.equal(s.saved(), null);
+    assert.deepEqual(s.notifications, []);
+    assert.equal(s.logs.length, 1);
+    assert.match(s.logs[0], /failed/);
+  }
+});
+
+/** 手动拨的定时器：timers 里是还没到点的，fire 让第一个到点。 */
+function manualTimers() {
+  const timers: Array<{ ms: number; fn: () => void }> = [];
+  return {
+    timers,
+    fire: () => timers.shift()!.fn(),
+    deps: {
+      setTimeout: (fn: () => void, ms: number) => {
+        const timer = { ms, fn, unref() {} };
+        timers.push(timer);
+        return timer;
       },
-    };
-  })();
-}
-
-function createGatedStream(text: string) {
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const factory = () =>
-    (async function* () {
-      yield { type: "text_delta", delta: text };
-      await gate;
-      yield {
-        type: "done",
-        reason: "stop",
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text }],
-          api: "openai-completions",
-          provider: "deepseek",
-          model: "deepseek-flash",
-          usage: DEFAULT_USAGE,
-          stopReason: "stop",
-          timestamp: 3000,
-        },
-      };
-    })();
-  return { factory, release };
-}
-
-function createCtx(
-  branch: any[],
-  options: {
-    sessionId?: string;
-    systemPrompt?: string;
-    streamFactory?: (model: any, context: any, options: any, callIndex: number) => any;
-    model?: any;
-    branchAvailable?: boolean;
-  } = {},
-) {
-  const calls: Array<{ model: any; context: any; options: any }> = [];
-  const ui = {
-    notifications: [] as Array<{ message: string; level?: string }>,
-    statuses: {} as Record<string, string>,
-    notify(message: string, level?: string) {
-      ui.notifications.push({ message, level });
-    },
-    setStatus(key: string, value: string) {
-      ui.statuses[key] = value;
-    },
-  };
-  const sessionId = options.sessionId ?? "session-1";
-  const model = options.model === undefined ? TEST_MODEL : options.model;
-  const registry = {
-    streamSimple(usedModel: any, context: any, requestOptions: any) {
-      calls.push({ model: usedModel, context, options: requestOptions });
-      const factory = options.streamFactory ?? (() => textStream("提交"));
-      return factory(usedModel, context, requestOptions, calls.length);
-    },
-  };
-  const ctx: any = {
-    cwd: "X:\\proj",
-    sessionManager: {
-      getBranch: () => (options.branchAvailable === false ? null : branch),
-      getSessionId: () => sessionId,
-    },
-    model,
-    modelRegistry: registry,
-    ui,
-    isIdle: () => true,
-    getSystemPrompt: () => options.systemPrompt ?? "MAIN SYSTEM PROMPT",
-  };
-  return { ctx, calls, ui };
-}
-
-function userEntry(id: string, text: string, timestamp = 1000) {
-  return {
-    type: "message",
-    id,
-    parentId: null,
-    timestamp: new Date(timestamp).toISOString(),
-    message: { role: "user", content: [{ type: "text", text }], timestamp },
-  };
-}
-
-function assistantEntry(id: string, options: { stopReason?: string; text?: string; timestamp?: number } = {}) {
-  const timestamp = options.timestamp ?? 2000;
-  return {
-    type: "message",
-    id,
-    parentId: null,
-    timestamp: new Date(timestamp).toISOString(),
-    message: {
-      role: "assistant",
-      content: [{ type: "text", text: options.text ?? "修好了" }],
-      api: "openai-completions",
-      provider: "deepseek",
-      model: "deepseek-flash",
-      usage: DEFAULT_USAGE,
-      stopReason: options.stopReason ?? "stop",
-      timestamp,
+      clearTimeout: (timer: any) => { if (timers.includes(timer)) timers.splice(timers.indexOf(timer), 1); },
     },
   };
 }
 
-function toolResultEntry(id: string, toolName: string, details: any, options: { isError?: boolean; timestamp?: number } = {}) {
-  const timestamp = options.timestamp ?? 1500;
-  return {
-    type: "message",
-    id,
-    parentId: null,
-    timestamp: new Date(timestamp).toISOString(),
-    message: {
-      role: "toolResult",
-      toolCallId: "call-" + id,
-      toolName,
-      content: [{ type: "text", text: "result" }],
-      details,
-      isError: options.isError ?? false,
-      timestamp,
-    },
-  };
-}
+test("先等设定的秒数再问，问了之后按设定的时间算超时", async () => {
+  const { timers, fire, deps } = manualTimers();
+  const s = start({ values: { delaySeconds: 5, timeoutSeconds: 9 }, stream: () => textStream("提交", { gate: new Promise(() => {}) }), deps });
+  await s.finishTurn();
+  assert.equal(s.calls.length, 0);
+  assert.deepEqual(timers.map((timer) => timer.ms), [5000]);
+  fire();
+  await s.flush();
+  assert.equal(s.calls.length, 1);
+  assert.deepEqual(timers.map((timer) => timer.ms), [9000]);
+  fire();
+  await s.flush();
+  assert.equal(s.calls[0].options.signal.aborted, true);
+  assert.equal(s.saved(), null);
+  assert.deepEqual(s.notifications, []);
+  assert.match(s.logs[0], /timed out/);
+});
 
-function customMessageEntry(id: string, customType: string, details: any, content = "", timestamp = 1600) {
-  return {
-    type: "custom_message",
-    id,
-    parentId: null,
-    timestamp: new Date(timestamp).toISOString(),
-    customType,
-    content,
-    display: true,
-    details,
-  };
-}
+test("等的时候用户发了消息或开始新一轮：不再问", async () => {
+  for (const name of ["input", "before_agent_start"]) {
+    const { timers, deps } = manualTimers();
+    const s = start({ values: { delaySeconds: 4 }, deps });
+    await s.finishTurn();
+    assert.equal(timers.length, 1);
+    await s.emit(name);
+    assert.deepEqual(timers, [], name);
+    assert.equal(s.calls.length, 0, name);
+    assert.match(s.logs[0], /invalidated/);
+  }
+});
 
-function customEntry(id: string, customType: string, data: any) {
-  return { type: "custom", id, parentId: null, timestamp: new Date(1700).toISOString(), customType, data };
-}
+test("指定了模型：只带最近 6 轮，工具结果截到 200 字，用短提示，不带工具，不用主对话的缓存", async () => {
+  const turns = [1, 2, 3, 4, 5, 6, 7, 8].map((i) => [userEntry("u" + i, "问题" + i, 1000 + i), assistantEntry("a" + i, { text: "回答" + i, timestamp: 2000 + i })]);
+  turns[7].splice(1, 0, toolResultEntry("t1", "read", undefined, "x".repeat(500), 1508));
+  const s = start({ values: { model: "other/model-x" }, branch: turns.flat(), stream: () => textStream("按建议改", { model: OTHER_MODEL }) });
+  await s.finishTurn();
+  assert.deepEqual(s.finds, ["other/model-x"]);
+  const { model, context, options } = s.calls[0];
+  assert.equal(model, OTHER_MODEL);
+  assert.equal(context.systemPrompt, XH_SUGGEST_SHORT_SYSTEM_PROMPT);
+  assert.equal(context.tools, undefined);
+  assert.equal(options.sessionId, undefined);
+  const texts = context.messages.map((message: any) => `${message.role}：${typeof message.content === "string" ? message.content : message.content[0].text}`);
+  assert.deepEqual(texts, [
+    ...[3, 4, 5, 6, 7].flatMap((i) => [`user：问题${i}`, `assistant：回答${i}`]),
+    "user：问题8", "user：" + "x".repeat(200), "assistant：回答8", "user：" + NEXT_PROMPT_INSTRUCTION,
+  ]);
+  assert.equal(s.saved().text, "按建议改");
+  assert.deepEqual([s.usage[0].provider, s.usage[0].model], ["other", "model-x"]);
+});
 
-function normalBranch() {
-  return [userEntry("u1", "把测试修好"), assistantEntry("a1")];
-}
-
-const mainUserMessage = { role: "user", content: [{ type: "text", text: "把测试修好" }], timestamp: 1000 };
-const mainAssistantMessage = {
-  role: "assistant",
-  content: [{ type: "text", text: "修好了" }],
-  api: "openai-completions",
-  provider: "deepseek",
-  model: "deepseek-flash",
-  usage: DEFAULT_USAGE,
-  stopReason: "stop",
-  timestamp: 2000,
-};
-const EXPECTED_SYSTEM_PROMPT = "MAIN SYSTEM PROMPT\n\nTOOL SECTION\n\nEXTRA SECTION";
-
-function fullTranscriptMessages() {
-  return [
-    {
-      role: "system",
-      content: "MAIN SYSTEM PROMPT",
-      sections: { tools: "TOOL SECTION", extra: "EXTRA SECTION" },
-      toolsAdded: SYSTEM_TOOLS,
-      timestamp: 0,
-    },
-    mainUserMessage,
-    mainAssistantMessage,
+test("指定的模型找不到、没登录或请求出错：安静跳过，不退回主模型", async () => {
+  const cases: Array<[string, Parameters<typeof start>[0], RegExp]> = [
+    ["找不到", { values: { model: "missing/model" } }, /skip/],
+    ["没登录", { values: { model: "other/model-x" }, registry: { find: () => { throw new Error("not logged in"); } } }, /skip/],
+    ["老版本 Pi 没有查找", { values: { model: "other/model-x" }, registry: { find: undefined } }, /skip/],
+    ["请求出错", { values: { model: "other/model-x" }, stream: () => errorStream("boom") }, /failed/],
   ];
-}
-
-async function flush(rounds = 10) {
-  for (let index = 0; index < rounds; index++) {
-    await new Promise((resolve) => setImmediate(resolve));
-  }
-}
-
-async function waitFor(predicate: () => boolean, attempts = 200) {
-  for (let index = 0; index < attempts; index++) {
-    if (predicate()) return true;
-    await new Promise((resolve) => setImmediate(resolve));
-  }
-  return predicate();
-}
-
-async function emitCaptured(fake: ReturnType<typeof createFakePi>, ctx: any) {
-  // Pi's order: the request is captured before the reply exists, then the reply ends.
-  const messages = fullTranscriptMessages();
-  const reply = messages.pop();
-  await fake.emit("context_with_system", { type: "context_with_system", messages }, ctx);
-  await fake.emit("message_end", { type: "message_end", message: reply }, ctx);
-}
-
-async function settle(fake: ReturnType<typeof createFakePi>, ctx: any, event: any = { type: "agent_settled", aborted: false }) {
-  await fake.emit("agent_settled", event, ctx);
-}
-
-// ---------------------------------------------------------------------------
-// 1. Filtering (pure function)
-// ---------------------------------------------------------------------------
-
-test("filterSuggestion: drops NONE/empty/multiline/long/same-as-user/assistant-tone and keeps short user voice", () => {
-  assert.equal(filterSuggestion("NONE", "上一句"), null);
-  assert.equal(filterSuggestion("none", "上一句"), null);
-  assert.equal(filterSuggestion("   ", "上一句"), null);
-  assert.equal(filterSuggestion("", "上一句"), null);
-  assert.equal(filterSuggestion(null, "上一句"), null);
-  assert.equal(filterSuggestion("先看日志\n再改", "上一句"), null);
-  assert.equal(filterSuggestion("先看日志\r再改", "上一句"), null);
-  assert.equal(filterSuggestion("测".repeat(MAX_SUGGESTION_CHARS + 1), "上一句"), null);
-  assert.equal(filterSuggestion("测".repeat(MAX_SUGGESTION_CHARS), "上一句"), "测".repeat(MAX_SUGGESTION_CHARS));
-  assert.equal(filterSuggestion("继续修", "继续修"), null);
-  assert.equal(filterSuggestion("  继续修  ", "继续修"), null);
-
-  for (const bad of [
-    "好的，我来处理",
-    "我来改一下",
-    "当然可以",
-    "Sure, I can help",
-    "I'll fix it",
-    "I’ll check it",
-    "Let me update the file",
-  ]) {
-    assert.equal(filterSuggestion(bad, "上一句"), null, bad);
-  }
-
-  assert.equal(filterSuggestion("提交", "把测试修好"), "提交");
-  assert.equal(filterSuggestion("按建议改", "把测试修好"), "按建议改");
-  assert.equal(filterSuggestion("先查再规划", "把测试修好"), "先查再规划");
-  assert.equal(filterSuggestion('"提交"', "把测试修好"), "提交");
-});
-
-// ---------------------------------------------------------------------------
-// 2. Normal generation, prefix reuse, file content, usage
-// ---------------------------------------------------------------------------
-
-test("normal settle writes prediction file, reuses captured prefix, sorts tools and records usage", async () => {
-  const root = makeRoot();
-  try {
-    const fixedNow = 1766000000000;
-    const fake = createFakePi();
-    createXhSuggest(fake.pi, { piAgentRoot: root, now: () => fixedNow });
-    const branch = normalBranch();
-    const { ctx, calls, ui } = createCtx(branch);
-
-    // context (no system) first, then the full context_with_system snapshot; the latter wins.
-    await fake.emit("context", { type: "context", messages: [mainUserMessage] }, ctx);
-    await emitCaptured(fake, ctx);
-    await settle(fake, ctx);
-    assert.equal(await waitFor(() => fs.existsSync(predictionPath(root))), true);
-
-    const saved = JSON.parse(fs.readFileSync(predictionPath(root), "utf8"));
-    assert.deepEqual(saved, {
-      sessionId: "session-1",
-      text: "提交",
-      forEntryId: "a1",
-      lastUserEntryId: "u1",
-      createdAt: fixedNow,
-    });
-    assert.deepEqual(fs.readdirSync(nextDir(root)), ["session-1.json"]);
-
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].model, TEST_MODEL);
-    assert.equal(calls[0].context.systemPrompt, EXPECTED_SYSTEM_PROMPT);
-    assert.equal(calls[0].context.messages.length, 3);
-    assert.deepEqual(calls[0].context.messages.slice(0, 2), [mainUserMessage, mainAssistantMessage]);
-    const instruction = calls[0].context.messages[2];
-    assert.equal(instruction.role, "user");
-    assert.equal(instruction.content, NEXT_PROMPT_INSTRUCTION);
-    assert.equal(instruction.timestamp, fixedNow);
-    assert.match(instruction.content, /user's perspective/i);
-    assert.match(instruction.content, /same language/i);
-    assert.match(instruction.content, /one single sentence/i);
-    assert.match(instruction.content, /as short as possible/i);
-    assert.match(instruction.content, /user's own voice/i);
-    assert.match(instruction.content, /never the assistant's voice/i);
-    assert.match(instruction.content, /NONE/);
-    assert.deepEqual(calls[0].context.tools.map((tool: any) => tool.name), ["bash", "read"]);
-
-    const options = calls[0].options;
-    assert.equal(options.maxTokens, 60);
-    assert.equal(options.reasoning, "off");
-    assert.equal(options.cacheRetention, "none");
-    assert.equal(options.disableContinuation, true);
-    assert.equal(options.sessionId, "session-1");
-    assert.ok(options.signal instanceof AbortSignal);
-    assert.equal(options.signal.aborted, false);
-
-    assert.equal(fake.usage.length, 1);
-    assert.equal(fake.usage[0].kind, "xh-suggest");
-    assert.equal(fake.usage[0].provider, "deepseek");
-    assert.equal(fake.usage[0].model, "deepseek-flash");
-    assert.deepEqual(fake.usage[0].usage, DEFAULT_USAGE);
-    assert.equal(typeof fake.usage[0].note, "string");
-    assert.equal(fake.entries.length, 0);
-    assert.equal(ui.notifications.length, 0);
-  } finally {
-    removeRoot(root);
+  for (const [name, options, log] of cases) {
+    const s = start(options);
+    await s.finishTurn();
+    assert.equal(s.calls.some((call) => call.model === MODEL), false, name);
+    assert.equal(s.saved(), null, name);
+    assert.deepEqual(s.notifications, [], name);
+    assert.match(s.logs[0], log, name);
   }
 });
 
-test("context fallback captures system prompt via ctx.getSystemPrompt and messages without system", async () => {
-  const root = makeRoot();
-  try {
-    const fake = createFakePi();
-    createXhSuggest(fake.pi, { piAgentRoot: root, now: () => 1234 });
-    const branch = normalBranch();
-    const { ctx, calls } = createCtx(branch, { streamFactory: () => textStream("按建议改"), systemPrompt: "FROM CTX" });
-    const user = { role: "user", content: "hello", timestamp: 1 };
-    const assistant = branch[1].message;
-    await fake.emit("context", { type: "context", messages: [user] }, ctx);
-    await fake.emit("message_end", { type: "message_end", message: assistant }, ctx);
-    await settle(fake, ctx);
-    assert.equal(await waitFor(() => fs.existsSync(predictionPath(root))), true);
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].context.systemPrompt, "FROM CTX");
-    assert.deepEqual(calls[0].context.messages.slice(0, 2), [user, assistant]);
-    assert.equal(calls[0].context.messages.length, 3);
-    const saved = JSON.parse(fs.readFileSync(predictionPath(root), "utf8"));
-    assert.equal(saved.text, "按建议改");
-  } finally {
-    removeRoot(root);
-  }
-});
-
-// ---------------------------------------------------------------------------
-// 3. Generation conditions
-// ---------------------------------------------------------------------------
-
-test("does not generate on aborted, errored, non-stop, missing-assistant or unavailable-branch turns", async () => {
-  // aborted event
-  {
-    const root = makeRoot();
-    try {
-      const fake = createFakePi();
-      createXhSuggest(fake.pi, { piAgentRoot: root });
-      const { ctx, calls } = createCtx(normalBranch());
-      await emitCaptured(fake, ctx);
-      await settle(fake, ctx, { type: "agent_settled", aborted: true });
-      await flush();
-      assert.equal(calls.length, 0);
-      assert.equal(fs.existsSync(predictionPath(root)), false);
-    } finally {
-      removeRoot(root);
-    }
-  }
-  // error stopReason
-  {
-    const root = makeRoot();
-    try {
-      const fake = createFakePi();
-      createXhSuggest(fake.pi, { piAgentRoot: root });
-      const branch = [userEntry("u1", "hi"), assistantEntry("a1", { stopReason: "error", text: "boom" })];
-      const { ctx, calls } = createCtx(branch);
-      await emitCaptured(fake, ctx);
-      await settle(fake, ctx);
-      await flush();
-      assert.equal(calls.length, 0);
-      assert.equal(fs.existsSync(predictionPath(root)), false);
-    } finally {
-      removeRoot(root);
-    }
-  }
-  // non-stop stopReason (length / toolUse / aborted)
-  for (const stopReason of ["length", "toolUse", "aborted"]) {
-    const root = makeRoot();
-    try {
-      const fake = createFakePi();
-      createXhSuggest(fake.pi, { piAgentRoot: root });
-      const branch = [userEntry("u1", "hi"), assistantEntry("a1", { stopReason })];
-      const { ctx, calls } = createCtx(branch);
-      await emitCaptured(fake, ctx);
-      await settle(fake, ctx);
-      await flush();
-      assert.equal(calls.length, 0, stopReason);
-      assert.equal(fs.existsSync(predictionPath(root)), false, stopReason);
-    } finally {
-      removeRoot(root);
-    }
-  }
-  // no assistant
-  {
-    const root = makeRoot();
-    try {
-      const fake = createFakePi();
-      createXhSuggest(fake.pi, { piAgentRoot: root });
-      const { ctx, calls } = createCtx([userEntry("u1", "hi")]);
-      await emitCaptured(fake, ctx);
-      await settle(fake, ctx);
-      await flush();
-      assert.equal(calls.length, 0);
-      assert.equal(fs.existsSync(predictionPath(root)), false);
-    } finally {
-      removeRoot(root);
-    }
-  }
-  // unavailable branch
-  {
-    const root = makeRoot();
-    try {
-      const fake = createFakePi();
-      createXhSuggest(fake.pi, { piAgentRoot: root });
-      const { ctx, calls } = createCtx(normalBranch(), { branchAvailable: false });
-      await emitCaptured(fake, ctx);
-      await settle(fake, ctx);
-      await flush();
-      assert.equal(calls.length, 0);
-      assert.equal(fs.existsSync(predictionPath(root)), false);
-    } finally {
-      removeRoot(root);
+test("两种模型都按设定的字数和口吻过滤", async () => {
+  for (const model of ["", "other/model-x"]) {
+    for (const [text, kept] of [["字".repeat(12), true], ["字".repeat(13), false], ["好的，我来处理", false]] as const) {
+      const s = start({ values: { model, maxChars: 12 }, stream: () => textStream(text) });
+      await s.finishTurn();
+      assert.equal(s.calls.length, 1);
+      assert.equal(s.saved()?.text ?? null, kept ? text : null, model + text);
     }
   }
 });
 
-test("does not generate while ask_user is pending; generates after answers close it", async () => {
-  const root = makeRoot();
-  try {
-    const fake = createFakePi();
-    createXhSuggest(fake.pi, { piAgentRoot: root });
-    const branch = [
-      userEntry("u1", "帮我决定"),
-      assistantEntry("a1"),
-      toolResultEntry("t1", "ask_user", { interventionRequired: true, ask: { askId: "q1", questions: [] } }),
-    ];
-    assert.equal(hasPendingAskUser(branch), true);
-    const { ctx, calls } = createCtx(branch);
-    await emitCaptured(fake, ctx);
-    await settle(fake, ctx);
-    await flush();
-    assert.equal(calls.length, 0);
-    assert.equal(fs.existsSync(predictionPath(root)), false);
-
-    // request_human_intervention uses the same interventionRequired marker.
-    const interventionBranch = [
-      userEntry("u1", "帮我操作"),
-      assistantEntry("a1"),
-      toolResultEntry("t2", "request_human_intervention", { interventionRequired: true, reason: "请点一下" }),
-    ];
-    assert.equal(hasPendingAskUser(interventionBranch), true);
-
-    // A delivered pi-web.ask.answers custom message closes the pending question.
-    branch.push(customMessageEntry("m1", "pi-web.ask.answers", { askId: "q1" }, "answers"));
-    assert.equal(hasPendingAskUser(branch), false);
-    await settle(fake, ctx);
-    assert.equal(await waitFor(() => fs.existsSync(predictionPath(root))), true);
-    assert.equal(calls.length, 1);
-  } finally {
-    removeRoot(root);
+test("启动时清掉一天以前的预测，新的留着", async () => {
+  const s = start({ deps: { now: () => NOW } });
+  fs.mkdirSync(s.nextDir, { recursive: true });
+  for (const [name, age] of [["old.json", 25], ["old.json.1.tmp", 25], ["fresh.json", 23], ["fresh.json.1.tmp", 23]] as const) {
+    const when = new Date(NOW - (STALE_PREDICTION_MS / 24) * age);
+    fs.writeFileSync(path.join(s.nextDir, name), "{}");
+    fs.utimesSync(path.join(s.nextDir, name), when, when);
   }
+  await s.emit("session_start");
+  assert.deepEqual(fs.readdirSync(s.nextDir).sort(), ["fresh.json", "fresh.json.1.tmp"]);
 });
 
-test("does not generate while the orchestrator settle gate is rejecting; allows after a state reset", async () => {
-  const root = makeRoot();
-  try {
-    const fake = createFakePi();
-    createXhSuggest(fake.pi, { piAgentRoot: root });
-    const gateBranch = [
-      ...normalBranch(),
-      customMessageEntry("g1", "orch_settle_gate", undefined, "[SETTLE_GATE 1/6]\nOpen tasks remain"),
-    ];
-    assert.equal(isGateRejecting(gateBranch), true);
-    const { ctx, calls } = createCtx(gateBranch);
-    await emitCaptured(fake, ctx);
-    await settle(fake, ctx);
-    await flush();
-    assert.equal(calls.length, 0);
-    assert.equal(fs.existsSync(predictionPath(root)), false);
-
-    // Real orchestrator pass writes orch_task_state with settleRetries 0 after the last gate message.
-    gateBranch.push(customEntry("s1", "orch_task_state", { settleRetries: 0, tasksVerified: true, tasks: [] }));
-    assert.equal(isGateRejecting(gateBranch), false);
-    await settle(fake, ctx);
-    assert.equal(await waitFor(() => fs.existsSync(predictionPath(root))), true);
-    assert.equal(calls.length, 1);
-
-    // A new user message also moves past an old gate rejection.
-    const oldGateThenNewTurn = [
-      ...gateBranch,
-      customMessageEntry("g2", "orch_settle_gate", undefined, "[SETTLE_GATE 2/6]"),
-      userEntry("u2", "继续"),
-      assistantEntry("a2"),
-    ];
-    assert.equal(isGateRejecting(oldGateThenNewTurn), false);
-  } finally {
-    removeRoot(root);
-  }
-});
-
-test("does not generate while a background task is running; allows after terminal event or notification", async () => {
-  const root = makeRoot();
-  try {
-    const fake = createFakePi();
-    createXhSuggest(fake.pi, { piAgentRoot: root });
-    const branch = [
-      userEntry("u1", "跑一下构建"),
-      toolResultEntry("t1", "bg_run", { task: { id: "bg-1", name: "build", status: "running" } }),
-      assistantEntry("a1"),
-    ];
-    assert.deepEqual(analyzeBackgroundWork(branch, new Set()), { running: true, uncertain: false });
-    const { ctx, calls } = createCtx(branch);
-    await emitCaptured(fake, ctx);
-    await settle(fake, ctx);
-    await flush();
-    assert.equal(calls.length, 0);
-    assert.equal(fs.existsSync(predictionPath(root)), false);
-
-    // Live terminal event clears the running task even before its notification is in the branch.
-    fake.pi.events.emit("pi-background-tasks:terminal:v1", {
-      schema_version: "pi-background-tasks.extension-terminal.v1",
-      task: { id: "bg-1", name: "build", status: "completed" },
-    });
-    await settle(fake, ctx);
-    assert.equal(await waitFor(() => fs.existsSync(predictionPath(root))), true);
-    assert.equal(calls.length, 1);
-
-    // A terminal notification entry alone also clears the task.
-    const notifiedBranch = [
-      userEntry("u1", "跑一下"),
-      toolResultEntry("t1", "bg_run", { task: { id: "bg-2", status: "running" } }),
-      customMessageEntry(
-        "n1",
-        "background-task-notification",
-        { id: "bg-2", status: "completed" },
-        "<background-task-notification><task-id>bg-2</task-id></background-task-notification>",
-      ),
-      assistantEntry("a2"),
-    ];
-    assert.deepEqual(analyzeBackgroundWork(notifiedBranch, new Set()), { running: false, uncertain: false });
-
-    // A stale orch_task_state activeBgTaskIds entry must not re-add a task already ended by notification.
-    const staleOrchBranch = [
-      userEntry("u1", "跑一下"),
-      customEntry("s1", "orch_task_state", { activeBgTaskIds: ["bg-9"] }),
-      toolResultEntry("t1", "bg_run", { task: { id: "bg-9", status: "running" } }),
-      customMessageEntry("n9", "background-task-notification", { id: "bg-9", status: "completed" }),
-      assistantEntry("a9"),
-    ];
-    assert.deepEqual(analyzeBackgroundWork(staleOrchBranch, new Set()), { running: false, uncertain: false });
-
-    // Unknown status / malformed task result is treated as uncertain (block generation).
-    const unknownBranch = [
-      userEntry("u1", "跑一下"),
-      toolResultEntry("t1", "bg_run", { task: { id: "bg-3", status: "mystery" } }),
-      assistantEntry("a1"),
-    ];
-    assert.equal(analyzeBackgroundWork(unknownBranch, new Set()).uncertain, true);
-    const malformedBranch = [
-      userEntry("u1", "跑一下"),
-      toolResultEntry("t1", "bg_run", {}),
-      assistantEntry("a1"),
-    ];
-    assert.equal(analyzeBackgroundWork(malformedBranch, new Set()).uncertain, true);
-  } finally {
-    removeRoot(root);
-  }
-});
-
-// ---------------------------------------------------------------------------
-// 4. Toggle command and config file
-// ---------------------------------------------------------------------------
-
-test("/suggest off stops requests and deletes the file; /suggest on restores; config uses atomic temp+rename", async () => {
-  const root = makeRoot();
-  try {
-    const fake = createFakePi();
-    createXhSuggest(fake.pi, { piAgentRoot: root, now: () => 5000 });
-    const branch = normalBranch();
-    const { ctx, calls, ui } = createCtx(branch);
-    const command = fake.commands.get("suggest");
-    assert.ok(command, "suggest command registered");
-
-    await command.handler("status", ctx);
-    assert.match(ui.statuses.xh_suggest, /开启/);
-    assert.equal(ui.notifications.length, 0);
-
-    await command.handler("off", ctx);
-    const configDir = path.join(root, "xh-config");
-    const configPath = path.join(configDir, "xh-suggest.json");
-    const afterOff = JSON.parse(fs.readFileSync(configPath, "utf8"));
-    assert.equal(afterOff.values.enabled, false);
-    assert.equal(afterOff.values.delaySeconds, 0);
-    assert.equal(typeof afterOff.updatedAt, "number");
-    assert.deepEqual(fs.readdirSync(configDir).filter((name) => name.endsWith(".tmp")), []);
-    assert.deepEqual(fs.readdirSync(root).filter((name) => name.endsWith(".tmp")), []);
-    assert.match(ui.statuses.xh_suggest, /关闭/);
-
-    await emitCaptured(fake, ctx);
-    await settle(fake, ctx);
-    await flush();
-    assert.equal(calls.length, 0);
-    assert.equal(fs.existsSync(predictionPath(root)), false);
-
-    await command.handler("on", ctx);
-    const afterOn = JSON.parse(fs.readFileSync(configPath, "utf8"));
-    assert.equal(afterOn.values.enabled, true);
-    assert.equal(afterOn.values.delaySeconds, 0);
-    assert.match(ui.statuses.xh_suggest, /开启/);
-    await settle(fake, ctx);
-    assert.equal(await waitFor(() => fs.existsSync(predictionPath(root))), true);
-    assert.equal(calls.length, 1);
-
-    // /suggest off removes this session's prediction file.
-    await command.handler("off", ctx);
-    assert.equal(fs.existsSync(predictionPath(root)), false);
-    await command.handler("on", ctx);
-    await flush();
-    assert.equal(ui.notifications.length, 0);
-  } finally {
-    removeRoot(root);
-  }
-});
-
-test("missing or corrupt config defaults to enabled without throwing; persisted off is honored", async () => {
-  // missing file => enabled
-  {
-    const root = makeRoot();
-    try {
-      const fake = createFakePi();
-      createXhSuggest(fake.pi, { piAgentRoot: root });
-      const { ctx, calls } = createCtx(normalBranch());
-      await emitCaptured(fake, ctx);
-      await settle(fake, ctx);
-      assert.equal(await waitFor(() => fs.existsSync(predictionPath(root))), true);
-      assert.equal(calls.length, 1);
-    } finally {
-      removeRoot(root);
-    }
-  }
-  // corrupt file => enabled, no throw
-  for (const corrupt of ["{not json", "null", JSON.stringify({ enabled: "yes" }), "[1,2]"]) {
-    const root = makeRoot();
-    try {
-      fs.writeFileSync(path.join(root, "xh-suggest.json"), corrupt, "utf8");
-      const fake = createFakePi();
-      assert.doesNotThrow(() => createXhSuggest(fake.pi, { piAgentRoot: root }));
-      const { ctx, calls } = createCtx(normalBranch());
-      await emitCaptured(fake, ctx);
-      await settle(fake, ctx);
-      assert.equal(await waitFor(() => fs.existsSync(predictionPath(root))), true);
-      assert.equal(calls.length, 1);
-    } finally {
-      removeRoot(root);
-    }
-  }
-  // persisted off at startup => disabled
-  {
-    const root = makeRoot();
-    try {
-      fs.writeFileSync(path.join(root, "xh-suggest.json"), JSON.stringify({ enabled: false }), "utf8");
-      const fake = createFakePi();
-      createXhSuggest(fake.pi, { piAgentRoot: root });
-      const { ctx, calls, ui } = createCtx(normalBranch());
-      await fake.emit("session_start", { type: "session_start" }, ctx);
-      await emitCaptured(fake, ctx);
-      await settle(fake, ctx);
-      await flush();
-      assert.equal(calls.length, 0);
-      assert.equal(fs.existsSync(predictionPath(root)), false);
-      assert.match(ui.statuses.xh_suggest, /关闭/);
-    } finally {
-      removeRoot(root);
-    }
-  }
-});
-
-// ---------------------------------------------------------------------------
-// 5. File channel: overwrite, deletion, stale cleanup, path safety
-// ---------------------------------------------------------------------------
-
-test("same session regenerates and overwrites the prediction file atomically", async () => {
-  const root = makeRoot();
-  try {
-    let nowMs = 1000;
-    const texts = ["提交", "按建议改"];
-    const fake = createFakePi();
-    createXhSuggest(fake.pi, { piAgentRoot: root, now: () => nowMs });
-    const branch = normalBranch();
-    const { ctx, calls } = createCtx(branch, {
-      streamFactory: () => textStream(texts.shift() ?? "提交"),
-    });
-    await emitCaptured(fake, ctx);
-    await settle(fake, ctx);
-    assert.equal(await waitFor(() => fs.existsSync(predictionPath(root))), true);
-    let saved = JSON.parse(fs.readFileSync(predictionPath(root), "utf8"));
-    assert.equal(saved.text, "提交");
-    assert.equal(saved.forEntryId, "a1");
-    assert.equal(saved.createdAt, 1000);
-
-    nowMs = 2000;
-    branch.push(userEntry("u2", "再调整一下"));
-    branch.push(assistantEntry("a2", { text: "调整好了" }));
-    await emitCaptured(fake, ctx);
-    await settle(fake, ctx);
-    assert.equal(await waitFor(() => calls.length === 2 && fs.existsSync(predictionPath(root))), true);
-    assert.equal(await waitFor(() => JSON.parse(fs.readFileSync(predictionPath(root), "utf8")).forEntryId === "a2"), true);
-    saved = JSON.parse(fs.readFileSync(predictionPath(root), "utf8"));
-    assert.deepEqual(saved, {
-      sessionId: "session-1",
-      text: "按建议改",
-      forEntryId: "a2",
-      lastUserEntryId: "u2",
-      createdAt: 2000,
-    });
-    assert.deepEqual(fs.readdirSync(nextDir(root)), ["session-1.json"]);
-  } finally {
-    removeRoot(root);
-  }
-});
-
-test("new input, before_agent_start and compaction delete the session prediction file", async () => {
-  const events = [
-    { name: "input", event: "input", payload: { type: "input", text: "新消息", source: "interactive" } },
-    {
-      name: "before_agent_start",
-      event: "before_agent_start",
-      payload: { type: "before_agent_start", systemPrompt: "S", messageType: "user", prompt: "新消息" },
-    },
-    { name: "session_before_compact", event: "session_before_compact", payload: { type: "session_before_compact" } },
-    { name: "session_compact", event: "session_compact", payload: { type: "session_compact" } },
-  ];
-  for (const item of events) {
-    const root = makeRoot();
-    try {
-      const fake = createFakePi();
-      createXhSuggest(fake.pi, { piAgentRoot: root });
-      const { ctx } = createCtx(normalBranch());
-      await emitCaptured(fake, ctx);
-      await settle(fake, ctx);
-      assert.equal(await waitFor(() => fs.existsSync(predictionPath(root))), true, item.name);
-      await fake.emit(item.event, item.payload, ctx);
-      assert.equal(fs.existsSync(predictionPath(root)), false, item.name);
-    } finally {
-      removeRoot(root);
-    }
-  }
-});
-
-test("session_start cleanup deletes files older than 24h and keeps fresh ones", async () => {
-  const root = makeRoot();
-  try {
-    const fixedNow = 1_800_000_000_000;
-    const dir = nextDir(root);
-    fs.mkdirSync(dir, { recursive: true });
-    const oldFile = path.join(dir, "old.json");
-    const freshFile = path.join(dir, "fresh.json");
-    const oldTmp = path.join(dir, "old.json.123.tmp");
-    const freshTmp = path.join(dir, "fresh.json.123.tmp");
-    for (const file of [oldFile, freshFile, oldTmp, freshTmp]) fs.writeFileSync(file, "{}", "utf8");
-    const setAge = (file: string, ageMs: number) => {
-      const date = new Date(fixedNow - ageMs);
-      fs.utimesSync(file, date, date);
-    };
-    setAge(oldFile, STALE_PREDICTION_MS + 60 * 60 * 1000);
-    setAge(freshFile, STALE_PREDICTION_MS - 60 * 60 * 1000);
-    setAge(oldTmp, STALE_PREDICTION_MS + 2 * 60 * 60 * 1000);
-    setAge(freshTmp, STALE_PREDICTION_MS - 2 * 60 * 60 * 1000);
-
-    const fake = createFakePi();
-    createXhSuggest(fake.pi, { piAgentRoot: root, now: () => fixedNow });
-    const { ctx, ui } = createCtx(normalBranch());
-    await fake.emit("session_start", { type: "session_start" }, ctx);
-    assert.equal(fs.existsSync(oldFile), false);
-    assert.equal(fs.existsSync(oldTmp), false);
-    assert.equal(fs.existsSync(freshFile), true);
-    assert.equal(fs.existsSync(freshTmp), true);
-    assert.match(ui.statuses.xh_suggest, /开启/);
-  } finally {
-    removeRoot(root);
-  }
-});
-
-test("sessionId containing path characters or invalid characters is rejected and writes nothing", async () => {
-  for (const bad of ["..", "../evil", "a/b", "a\\b", "bad..id", "", "a b", "a.b"]) {
-    assert.equal(isValidSessionId(bad), false, bad);
-  }
-  assert.equal(isValidSessionId("aB_1-2"), true);
-
-  const root = makeRoot();
-  try {
-    for (const bad of ["..", "../evil", "a/b", "a\\b", "bad..id"]) {
-      const fake = createFakePi();
-      createXhSuggest(fake.pi, { piAgentRoot: root });
-      const { ctx, calls } = createCtx(normalBranch(), { sessionId: bad });
-      await emitCaptured(fake, ctx);
-      await settle(fake, ctx);
-      await flush();
-      assert.equal(calls.length, 0, bad);
-    }
-    assert.equal(fs.existsSync(nextDir(root)), false);
-    assert.equal(fs.existsSync(path.join(root, "evil.json")), false);
-    // Batch 7: extension load writes its schema (and makeRoot pins delaySeconds) under xh-config only.
-    assert.deepEqual(fs.readdirSync(root), ["xh-config"]);
-  } finally {
-    removeRoot(root);
-  }
-});
-
-// ---------------------------------------------------------------------------
-// 6. Invalidation, single-flight, timeout / errors
-// ---------------------------------------------------------------------------
-
-test("in-flight request is aborted on input/before_agent_start/compaction/model_select and leaves no file or temp file", async () => {
-  const events = [
-    { name: "input", event: "input", payload: { type: "input", text: "新消息", source: "interactive" } },
-    {
-      name: "before_agent_start",
-      event: "before_agent_start",
-      payload: { type: "before_agent_start", systemPrompt: "S", messageType: "user", prompt: "新消息" },
-    },
-    { name: "session_before_compact", event: "session_before_compact", payload: { type: "session_before_compact" } },
-    { name: "session_compact", event: "session_compact", payload: { type: "session_compact" } },
-    {
-      name: "model_select",
-      event: "model_select",
-      payload: { type: "model_select", model: TEST_MODEL, previousModel: undefined, source: "set" },
-    },
-  ];
-  for (const item of events) {
-    const root = makeRoot();
-    try {
-      const debugLogs: string[] = [];
-      const fake = createFakePi();
-      createXhSuggest(fake.pi, { piAgentRoot: root, debugLog: (message) => debugLogs.push(message) });
-      const gated = createGatedStream("提交");
-      const { ctx, calls, ui } = createCtx(normalBranch(), { streamFactory: gated.factory });
-      await emitCaptured(fake, ctx);
-      await settle(fake, ctx);
-      assert.equal(await waitFor(() => calls.length === 1), true, item.name);
-      assert.equal(calls[0].options.signal.aborted, false, item.name);
-
-      await fake.emit(item.event, item.payload, ctx);
-      assert.equal(calls[0].options.signal.aborted, true, item.name);
-
-      gated.release();
-      await flush();
-      assert.equal(fs.existsSync(predictionPath(root)), false, item.name);
-      if (fs.existsSync(nextDir(root))) {
-        assert.deepEqual(fs.readdirSync(nextDir(root)).filter((name) => name.endsWith(".tmp")), [], item.name);
-      }
-      assert.equal(fake.usage.length, 0, item.name);
-      assert.equal(ui.notifications.length, 0, item.name);
-      assert.equal(debugLogs.length, 1, item.name);
-    } finally {
-      removeRoot(root);
-    }
-  }
-});
-
-test("only one side request runs per session; a newer settle supersedes the older in-flight request", async () => {
-  const root = makeRoot();
-  try {
-    const fake = createFakePi();
-    createXhSuggest(fake.pi, { piAgentRoot: root, now: () => 7000, debugLog: () => {} });
-    const first = createGatedStream("提交");
-    const second = createGatedStream("按建议改");
-    let count = 0;
-    const branch = normalBranch();
-    const { ctx, calls } = createCtx(branch, {
-      streamFactory: () => {
-        count += 1;
-        return count === 1 ? first.factory() : second.factory();
-      },
-    });
-    await emitCaptured(fake, ctx);
-    await settle(fake, ctx);
-    assert.equal(await waitFor(() => calls.length === 1), true);
-
-    branch.push(assistantEntry("a2", { text: "再改一点" }));
-    await settle(fake, ctx);
-    assert.equal(await waitFor(() => calls.length === 2), true);
-    assert.equal(calls[0].options.signal.aborted, true);
-    assert.equal(calls[1].options.signal.aborted, false);
-
-    second.release();
-    assert.equal(await waitFor(() => fs.existsSync(predictionPath(root))), true);
-    let saved = JSON.parse(fs.readFileSync(predictionPath(root), "utf8"));
-    assert.equal(saved.text, "按建议改");
-    assert.equal(saved.forEntryId, "a2");
-
-    // The superseded request completing late must not overwrite the newer file.
-    first.release();
-    await flush();
-    saved = JSON.parse(fs.readFileSync(predictionPath(root), "utf8"));
-    assert.equal(saved.text, "按建议改");
-    assert.equal(saved.forEntryId, "a2");
-    assert.equal(fake.usage.length, 1);
-  } finally {
-    removeRoot(root);
-  }
-});
-
-test("timeout and provider failures abandon silently without a file or ui.notify", async () => {
-  // timeout with injected timer
-  {
-    const root = makeRoot();
-    try {
-      let scheduled: { fn: () => void; ms: number } | null = null;
-      let cleared = 0;
-      const debugLogs: string[] = [];
-      const fake = createFakePi();
-      createXhSuggest(fake.pi, {
-        piAgentRoot: root,
-        debugLog: (message) => debugLogs.push(message),
-        setTimeout: (fn, ms) => {
-          scheduled = { fn, ms };
-          return { unref() { return this; } };
-        },
-        clearTimeout: () => {
-          cleared += 1;
-        },
-      });
-      const { ctx, calls, ui } = createCtx(normalBranch(), {
-        streamFactory: () =>
-          (async function* () {
-            await new Promise(() => {});
-          })(),
-      });
-      await emitCaptured(fake, ctx);
-      await settle(fake, ctx);
-      assert.equal(await waitFor(() => calls.length === 1 && scheduled !== null), true);
-      assert.equal(scheduled!.ms, 8000);
-      scheduled!.fn();
-      await flush();
-      assert.equal(calls[0].options.signal.aborted, true);
-      assert.equal(fs.existsSync(predictionPath(root)), false);
-      assert.equal(ui.notifications.length, 0);
-      assert.equal(debugLogs.length, 1);
-      assert.match(debugLogs[0], /timed out/);
-      assert.ok(cleared >= 1);
-    } finally {
-      removeRoot(root);
-    }
-  }
-  // provider error event
-  {
-    const root = makeRoot();
-    try {
-      const debugLogs: string[] = [];
-      const fake = createFakePi();
-      createXhSuggest(fake.pi, { piAgentRoot: root, debugLog: (message) => debugLogs.push(message) });
-      const { ctx, calls, ui } = createCtx(normalBranch(), {
-        streamFactory: () =>
-          (async function* () {
-            yield { type: "error", reason: "error", error: { errorMessage: "upstream boom" } };
-          })(),
-      });
-      await emitCaptured(fake, ctx);
-      await settle(fake, ctx);
-      assert.equal(await waitFor(() => debugLogs.length === 1), true);
-      assert.equal(calls.length, 1);
-      assert.equal(fs.existsSync(predictionPath(root)), false);
-      assert.equal(ui.notifications.length, 0);
-      assert.match(debugLogs[0], /failed/);
-    } finally {
-      removeRoot(root);
-    }
-  }
-  // synchronous throw from streamSimple
-  {
-    const root = makeRoot();
-    try {
-      const debugLogs: string[] = [];
-      const fake = createFakePi();
-      createXhSuggest(fake.pi, { piAgentRoot: root, debugLog: (message) => debugLogs.push(message) });
-      const { ctx, ui } = createCtx(normalBranch(), {
-        streamFactory: () => {
-          throw new Error("sync boom");
-        },
-      });
-      await emitCaptured(fake, ctx);
-      await settle(fake, ctx);
-      assert.equal(await waitFor(() => debugLogs.length === 1), true);
-      assert.equal(fs.existsSync(predictionPath(root)), false);
-      assert.equal(ui.notifications.length, 0);
-      assert.match(debugLogs[0], /failed/);
-    } finally {
-      removeRoot(root);
-    }
-  }
-});
-
-// ---------------------------------------------------------------------------
-// The final reply belongs to the prediction request, exactly once
-// ---------------------------------------------------------------------------
-
-test("the side request is the captured prefix plus this turn's reply; a capture without its own reply is not used", async () => {
-  const root = makeRoot();
-  try {
-    const fake = createFakePi();
-    createXhSuggest(fake.pi, { piAgentRoot: root });
-    const branch: any[] = normalBranch();
-    const { ctx, calls } = createCtx(branch);
-    const context = () => fake.emit("context_with_system", { type: "context_with_system", messages: fullTranscriptMessages().slice(0, 2) }, ctx);
-    const end = (message: any) => fake.emit("message_end", { type: "message_end", message }, ctx);
-
-    await context();
-    await end(branch[1].message);
-    await settle(fake, ctx);
-    assert.equal(await waitFor(() => calls.length === 1), true);
-    assert.deepEqual(calls[0].context.messages.slice(0, -1), [mainUserMessage, branch[1].message]);
-
-    // A newer reply is on the branch, but the capture still belongs to the older one.
-    branch.push(assistantEntry("a2", { text: "又改了", timestamp: 5000 }));
-    await settle(fake, ctx);
-    await flush();
-    assert.equal(calls.length, 1, "stale reply");
-
-    // Captured, but this request never got a reply.
-    await context();
-    await settle(fake, ctx);
-    await flush();
-    assert.equal(calls.length, 1, "no reply");
-
-    // Another session never sees this capture.
-    await end(branch[2].message);
-    const other = createCtx(branch, { sessionId: "session-2" });
-    await settle(fake, other.ctx);
-    await flush();
-    assert.equal(other.calls.length, 0, "other session");
-  } finally {
-    removeRoot(root);
-  }
-});
-
-test("/suggest 改开关：带 BOM 的配置照常保留其余设置；写坏的配置不动并提示", async () => {
-  const root = makeRoot();
-  try {
-    const fake = createFakePi();
-    createXhSuggest(fake.pi, { piAgentRoot: root, now: () => 5000 });
-    const { ctx, ui } = createCtx(normalBranch());
-    const command = fake.commands.get("suggest");
-    const configPath = path.join(root, "xh-config", "xh-suggest.json");
-    fs.mkdirSync(path.dirname(configPath), { recursive: true });
-    fs.writeFileSync(configPath, "\ufeff" + JSON.stringify({ values: { maxChars: 33 }, note: "keep" }));
-    await command.handler("off", ctx);
-    assert.deepEqual(JSON.parse(fs.readFileSync(configPath, "utf8")), { values: { maxChars: 33, enabled: false }, note: "keep", updatedAt: 5000 });
-    fs.writeFileSync(configPath, '{"values": {"maxChars": 33,');
-    await command.handler("on", ctx);
-    assert.equal(fs.readFileSync(configPath, "utf8"), '{"values": {"maxChars": 33,');
-    assert.match(JSON.stringify(ui.notifications), /没有改动/);
-  } finally {
-    removeRoot(root);
+test("会话编号不合法就不问也不写", async () => {
+  for (const sessionId of ["", "..", "../evil", "a/b", "a\\b", "a.b", "a b", "C:", "会话", "x".repeat(129)]) {
+    const s = start({ sessionId });
+    await s.finishTurn();
+    assert.equal(s.calls.length, 0, sessionId);
+    assert.deepEqual(fs.readdirSync(s.root), ["xh-config"], sessionId);
   }
 });

@@ -81,37 +81,6 @@ export function suggestSettings(modelOptions: SettingOption[]): SettingsDefiniti
   };
 }
 
-/** Build the model dropdown options from ctx.modelRegistry.getAvailable(). First option is always follow-session. */
-export function modelOptionsFromRegistry(registry: any): SettingOption[] {
-  const options: SettingOption[] = [{ ...FOLLOW_SESSION_OPTION }];
-  try {
-    if (!registry || typeof registry.getAvailable !== "function") return options;
-    const available = registry.getAvailable();
-    if (!Array.isArray(available)) return options;
-    const seen = new Set<string>([""]);
-    for (const raw of available) {
-      if (!isPlainRecord(raw)) continue;
-      const provider = typeof raw.provider === "string" ? raw.provider.trim() : "";
-      const id =
-        typeof raw.id === "string" && raw.id.trim() !== ""
-          ? raw.id.trim()
-          : typeof raw.modelId === "string" && raw.modelId.trim() !== ""
-            ? raw.modelId.trim()
-            : "";
-      if (provider === "" || id === "") continue;
-      const value = provider + "/" + id;
-      if (seen.has(value)) continue;
-      seen.add(value);
-      const name = typeof raw.name === "string" && raw.name.trim() !== "" ? raw.name.trim() : id;
-      const label = name === id ? value : name + "（" + value + "）";
-      options.push({ value, label });
-    }
-  } catch {
-    // Unavailable registry / throwing getAvailable: only the fixed follow-session option remains.
-  }
-  return options;
-}
-
 /** 旧版只有一个开关，存在 <piAgentRoot>/xh-suggest.json。 */
 export function readLegacyEnabled(legacyPath: string): unknown {
   try {

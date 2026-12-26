@@ -3,8 +3,8 @@
 
 import * as path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { createSettingsStore, settingsPaths, writeJsonFileAtomic, type EffectiveSetting } from "./extensionSettings.ts";
-import { modelOptionsFromRegistry, readLegacyEnabled, readXhUserFile, suggestSettings, type XhSuggestValues } from "./xhConfig.ts";
+import { createSettingsStore, modelOptionsFromRegistry, settingsPaths, writeJsonFileAtomic, type EffectiveSetting } from "./extensionSettings.ts";
+import { FOLLOW_SESSION_OPTION, readLegacyEnabled, readXhUserFile, suggestSettings, type XhSuggestValues } from "./xhConfig.ts";
 
 const SOURCE_LABELS: Record<string, string> = { file: "用户设置", env: "环境变量", default: "默认" };
 
@@ -42,7 +42,7 @@ export function createSettingsState(options: {
     } catch {
       // A stale ctx throws on access; fall back to the fixed option.
     }
-    return suggestSettings(modelOptionsFromRegistry(registry));
+    return suggestSettings(modelOptionsFromRegistry(registry, FOLLOW_SESSION_OPTION));
   }
 
   // Reads the settings and writes the schema right away; until a ctx arrives the model list has only "follow the session".
