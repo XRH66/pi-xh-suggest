@@ -1,4 +1,4 @@
-// starter-slice1/extensions/xh-suggest/sideRequest.ts
+// extensions/xh-suggest/sideRequest.ts
 // The one short extra request per session that asks for the next message: wait, send, filter, write.
 // It can be cancelled at any point; nothing is written once it has been.
 

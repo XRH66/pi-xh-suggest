@@ -1,4 +1,4 @@
-// starter-slice1/extensions/xh-suggest/predictionStore.ts
+// extensions/xh-suggest/predictionStore.ts
 // The prediction files the Oxherd gateway reads: <piAgentRoot>/xh-suggest/next/<sessionId>.json.
 
 import * as fs from "node:fs";

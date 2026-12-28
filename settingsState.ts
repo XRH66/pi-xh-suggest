@@ -1,4 +1,4 @@
-// starter-slice1/extensions/xh-suggest/settingsState.ts
+// extensions/xh-suggest/settingsState.ts
 // The settings in effect, the status line that shows them, and the on/off switch behind /suggest.
 
 import * as path from "node:path";
@@ -69,7 +69,7 @@ export function createSettingsState(options: {
 
   function showStatus(ctx: ExtensionContext | undefined, detailed = false): void {
     try {
-      const head = store.values.enabled ? "下一句预测: 开启" : "下一句预测: 关闭";
+      const head = store.values.enabled ? "输入预测: 开启" : "输入预测: 关闭";
       (ctx as any)?.ui?.setStatus?.("xh_suggest", detailed ? head + " · " + describeEffective() : head);
     } catch {
       // UI is optional (headless / tests).
@@ -96,7 +96,7 @@ export function createSettingsState(options: {
         writeJsonFileAtomic(valuesPath, { ...file, values: { ...file.values, enabled }, updatedAt: now() }, log, "xh-suggest");
       if (saved) return true;
       try {
-        (ctx as any)?.ui?.notify?.((file === null ? "配置文件读不了，没有改动：" : "配置没有写成，没有改动：") + valuesPath, "error");
+        (ctx as any)?.ui?.notify?.((file === null ? "无法读取配置文件，未修改：" : "配置写入失败，未修改：") + valuesPath, "error");
       } catch {
         // UI is optional.
       }

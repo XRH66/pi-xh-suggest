@@ -1,4 +1,4 @@
-// starter-slice1/extensions/xh-suggest/suggestionText.ts
+// extensions/xh-suggest/suggestionText.ts
 // What the model is asked, and which of its answers are good enough to show.
 
 export const MAX_SUGGESTION_CHARS = 50;

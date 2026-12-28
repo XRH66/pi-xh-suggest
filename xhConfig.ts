@@ -1,4 +1,4 @@
-// starter-slice1/extensions/xh-suggest/xhConfig.ts
+// extensions/xh-suggest/xhConfig.ts
 // 本扩展的设置项。读取、校验、写 schema 都在共用的 extensionSettings.ts。
 
 import * as fs from "node:fs";
@@ -17,8 +17,8 @@ export const FOLLOW_SESSION_OPTION: SettingOption = { value: "", label: "跟随�
 const ITEMS: readonly SettingDefinition[] = [
   {
     key: "enabled",
-    label: "一轮结束后预测下一句",
-    help: "关闭后不再预测。",
+    label: "每轮结束后预测下一条输入",
+    help: "关闭后不再预测",
     type: "boolean",
     default: true,
     applies: "next_turn",
@@ -26,8 +26,8 @@ const ITEMS: readonly SettingDefinition[] = [
   },
   {
     key: "model",
-    label: "预测用的模型",
-    help: "跟随当前会话最省；指定模型时只参考最近 6 轮对话，模型不可用时会跳过，不会退回当前会话的模型。",
+    label: "预测模型",
+    help: "跟随当前会话最节省。指定模型时仅参考最近 6 轮对话，模型不可用时跳过，不会改用当前会话的模型。",
     type: "model",
     default: "",
     applies: "next_turn",
@@ -36,7 +36,7 @@ const ITEMS: readonly SettingDefinition[] = [
   {
     key: "maxChars",
     label: "预测最长字数",
-    help: "预测文字超过这个字数会被丢弃。按字符计算，表情也算一个字。",
+    help: "预测内容超过该字数时丢弃，按字符计算，表情计为一个字",
     type: "number",
     default: 50,
     min: 10,
@@ -47,8 +47,8 @@ const ITEMS: readonly SettingDefinition[] = [
   },
   {
     key: "delaySeconds",
-    label: "一轮结束后等多久再预测（秒）",
-    help: "一轮结束并通过全部前置判断后，先等这么久再发预测请求；等待期间用户发消息或新一轮开始就取消。",
+    label: "每轮结束后的预测等待时间（秒）",
+    help: "每轮结束后等待该时长再发送预测请求，等待期间发送消息或开始新一轮则取消",
     type: "number",
     default: 2,
     min: 0,
@@ -60,7 +60,7 @@ const ITEMS: readonly SettingDefinition[] = [
   {
     key: "timeoutSeconds",
     label: "预测请求超时（秒）",
-    help: "预测请求超过这个时间仍未完成就放弃，不显示错误。",
+    help: "预测请求超过该时长仍未完成则放弃，不显示错误",
     type: "number",
     default: 8,
     min: 3,
@@ -75,8 +75,8 @@ const ITEMS: readonly SettingDefinition[] = [
 export function suggestSettings(modelOptions: SettingOption[]): SettingsDefinition {
   return {
     extension: "xh-suggest",
-    title: "下一句预测",
-    description: "一轮回复结束后预测你下一句可能想说的话，显示在输入框上方。",
+    title: "输入预测",
+    description: "每轮回复结束后预测下一条输入，显示在输入框上方",
     items: ITEMS.map((item) => (item.type === "model" ? { ...item, options: modelOptions } : item)),
   };
 }

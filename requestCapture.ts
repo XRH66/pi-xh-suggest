@@ -1,4 +1,4 @@
-// starter-slice1/extensions/xh-suggest/requestCapture.ts
+// extensions/xh-suggest/requestCapture.ts
 // A copy of the main conversation's last request: Pi AgentMessage[] -> LLM messages, system prompt and tools.
 // Mirrors convertToLlm in pi-coding-agent dist/core/messages.js without a runtime import.
 

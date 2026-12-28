@@ -1,4 +1,4 @@
-// starter-slice1/extensions/xh-suggest/sessionBranch.ts
+// extensions/xh-suggest/sessionBranch.ts
 // Read-only lookups in the current session: its id, its last messages and their text.
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";

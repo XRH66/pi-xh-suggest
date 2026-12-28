@@ -1,4 +1,4 @@
-// starter-slice1/extensions/xh-suggest/testKit.ts
+// extensions/xh-suggest/testKit.ts
 // Shared by the tests of this extension: a fake Pi with one session, and prediction requests that answer on cue.
 // Every start gets its own agent folder; the user's is never touched.
 

@@ -53,7 +53,7 @@ test("旧版的开关文件：新文件里没写开关才看它，看不懂就�
 test("/suggest status 写出每一项的值和来源；off 停掉并删掉预测，on 恢复；其余设置保留", async () => {
   const s = start({ values: { maxChars: 77 }, deps: { now: () => 5000, env: { XH_SUGGEST_TIMEOUT_SECONDS: "15" } } });
   await s.command("status");
-  for (const part of ["预测最长字数=77（用户设置）", "一轮结束后预测下一句=开启（默认）", "预测请求超时（秒）=15（环境变量）"]) assert.ok(s.statuses.xh_suggest.includes(part), s.statuses.xh_suggest);
+  for (const part of ["预测最长字数=77（用户设置）", "每轮结束后预测下一条输入=开启（默认）", "预测请求超时（秒）=15（环境变量）"]) assert.ok(s.statuses.xh_suggest.includes(part), s.statuses.xh_suggest);
   await s.finishTurn();
   assert.notEqual(s.saved(), null);
 
@@ -81,7 +81,7 @@ test("/suggest 改开关：带 BOM 的设置文件照常改；写坏的不动，
   fs.writeFileSync(valuesFile(s.root), '{"values": {"maxChars": 33,');
   await s.command("on");
   assert.equal(fs.readFileSync(valuesFile(s.root), "utf8"), '{"values": {"maxChars": 33,');
-  assert.match(s.notifications.join(), /没有改动/);
+  assert.match(s.notifications.join(), /未修改/);
 });
 
 test("每轮开始和结束都看一眼设置文件：没变不重写，变了马上用新的", async () => {

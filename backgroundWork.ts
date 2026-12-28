@@ -1,4 +1,4 @@
-// starter-slice1/extensions/xh-suggest/backgroundWork.ts
+// extensions/xh-suggest/backgroundWork.ts
 // Is a background task of this session still running? Then the model will be woken again and no prediction is made.
 
 import { isPlainRecord as isRecord } from "./extensionSettings.ts";

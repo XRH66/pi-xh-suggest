@@ -109,7 +109,7 @@ export function validateSetting(item: SettingDefinition, value: unknown): string
     return null;
   }
   if (typeof value !== "string") return "必须是字符串";
-  if (item.type === "enum") return item.options?.some((option) => option.value === value) ? null : "不在可选项里";
+  if (item.type === "enum") return item.options?.some((option) => option.value === value) ? null : "不在可选范围内";
   // model：空字符串表示不指定；指定的模型不存在时由使用方跳过，不在这里拦。
   return value === "" || /^[^/]+\/.+$/.test(value) ? null : "格式应为 provider/modelId";
 }
@@ -152,9 +152,9 @@ function readUserValues(valuesPath: string, log: Log, label: string): Record<str
     const parsed = readJsonFile(valuesPath);
     if (isPlainRecord(parsed) && parsed.values === undefined) return {};
     if (isPlainRecord(parsed) && isPlainRecord(parsed.values)) return parsed.values;
-    log(`[${label}] 设置文件格式不对，按没有设置过处理：${valuesPath}`);
+    log(`[${label}] 设置文件格式不正确，按未设置处理：${valuesPath}`);
   } catch {
-    log(`[${label}] 设置文件损坏或读不了，按没有设置过处理：${valuesPath}`);
+    log(`[${label}] 设置文件损坏或无法读取，按未设置处理：${valuesPath}`);
   }
   return {};
 }

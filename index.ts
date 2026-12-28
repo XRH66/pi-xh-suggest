@@ -1,4 +1,4 @@
-// starter-slice1/extensions/xh-suggest/index.ts
+// extensions/xh-suggest/index.ts
 // Next-turn prompt suggestion extension for Pi 1.10+ (Win11 x64). This file only wires Pi's events to the parts:
 //   requestCapture.ts   read-only copy of the main conversation's last request
 //   backgroundWork.ts   is a background task still running (sessionHold.ts: is the user or a check being waited for)
@@ -274,7 +274,7 @@ export function createXhSuggest(pi: ExtensionAPI, deps: SuggestDeps = {}): void 
   // --- /suggest command (zero Token, silent) ---------------------------------
 
   pi.registerCommand("suggest", {
-    description: "开启或关闭一轮结束后的下一句预测：/suggest [on|off|status]",
+    description: "开启或关闭每轮结束后的输入预测：/suggest [on|off|status]",
     handler: async (args, ctx) => {
       const arg = (args ?? "").trim().toLowerCase();
       if (arg === "" || arg === "status") {
@@ -294,7 +294,7 @@ export function createXhSuggest(pi: ExtensionAPI, deps: SuggestDeps = {}): void 
         return;
       }
       try {
-        (ctx as any)?.ui?.notify?.("不支持的参数「" + arg + "」，可选：/suggest on | off | status", "warning");
+        (ctx as any)?.ui?.notify?.("不支持的参数“" + arg + "”，可选：/suggest on | off | status", "warning");
       } catch {
         // UI is optional.
       }
